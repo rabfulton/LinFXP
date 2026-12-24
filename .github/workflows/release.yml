@@ -1,0 +1,152 @@
+name: Release Packages
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-deb:
+    name: Build Debian package (.deb)
+    runs-on: ubuntu-latest
+    container:
+      image: debian:trixie
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build and test dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            ninja-build \
+            pkg-config \
+            dpkg-dev \
+            fakeroot \
+            qt6-base-dev \
+            libssh-dev \
+            libsecret-1-dev \
+            python3 \
+            python3-paramiko \
+            openssh-client
+
+      - name: Configure, build, and test
+        run: |
+          umask 0022
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr \
+            -DBUILD_TESTING=ON
+          cmake --build build --parallel
+          ctest --test-dir build --output-on-failure
+          ./build/linfxp --version
+
+      - name: Build .deb package
+        run: |
+          mkdir -p dist-deb
+          cpack --config build/CPackConfig.cmake -G DEB -B dist-deb
+          ls -lh dist-deb/*.deb
+          dpkg-deb --info dist-deb/*.deb
+          dpkg-deb --contents dist-deb/*.deb
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deb-package
+          path: dist-deb/*.deb
+          if-no-files-found: error
+
+  build-rpm:
+    name: Build RPM package (.rpm)
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:42
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build and test dependencies
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            gcc-c++ \
+            cmake \
+            ninja-build \
+            pkgconf-pkg-config \
+            rpm-build \
+            qt6-qtbase-devel \
+            libssh-devel \
+            libsecret-devel \
+            python3 \
+            python3-paramiko \
+            openssh-clients
+
+      - name: Configure, build, and test
+        run: |
+          umask 0022
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr \
+            -DBUILD_TESTING=ON
+          cmake --build build --parallel
+          ctest --test-dir build --output-on-failure
+          ./build/linfxp --version
+
+      - name: Build .rpm package
+        run: |
+          mkdir -p dist-rpm
+          cpack --config build/CPackConfig.cmake -G RPM -B dist-rpm
+          ls -lh dist-rpm/*.rpm
+          rpm -qip dist-rpm/*.rpm
+          rpm -qpR dist-rpm/*.rpm
+          rpm -qlp dist-rpm/*.rpm
+
+      - name: Upload .rpm artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rpm-package
+          path: dist-rpm/*.rpm
+          if-no-files-found: error
+
+  publish-release:
+    name: Attach packages to GitHub Release
+    needs: [build-deb, build-rpm]
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout VERSION
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: VERSION
+
+      - name: Check release tag matches VERSION
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version="$(tr -d '[:space:]' < VERSION)"
+          tag_version="${RELEASE_TAG#v}"
+          if [ "$tag_version" != "$version" ]; then
+            echo "::warning::Release tag '${RELEASE_TAG}' does not match VERSION file ('${version}'). Packages were built with version '${version}'."
+          fi
+
+      - name: Download built packages
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate checksums and upload release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          cd release-assets
+          sha256sum *.deb *.rpm > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload "$RELEASE_TAG" *.deb *.rpm SHA256SUMS.txt --clobber
