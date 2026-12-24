@@ -85,6 +85,9 @@ int main(int argc, char **argv) {
     }
     try {
         Window window;
+        int themeArg = app.arguments().indexOf("--theme");
+        if (themeArg >= 0 && themeArg + 1 < app.arguments().size())
+            window.setThemeMode(Theme::modeFromString(app.arguments()[themeArg + 1]));
         window.show();
         int screenshot = app.arguments().indexOf("--screenshot");
         if (screenshot >= 0 && screenshot + 1 < app.arguments().size()) {

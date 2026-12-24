@@ -1,21 +1,26 @@
 #pragma once
 #include "ssh.h"
+#include "theme.h"
 #include <QComboBox>
 #include <QJsonArray>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMainWindow>
 #include <QMenu>
+#include <QPushButton>
 #include <QTimer>
+#include <QToolButton>
 #include <QTreeWidget>
 
 class Window : public QMainWindow {
   public:
     Window();
     void demo();
+    void setThemeMode(Theme::Mode mode, bool persist = false);
 
   protected:
     void closeEvent(QCloseEvent *event) override;
+    void changeEvent(QEvent *event) override;
 
   private:
     friend class ConnectionProfileTests;
@@ -24,6 +29,10 @@ class Window : public QMainWindow {
         QLineEdit *path;
         QTreeWidget *tree;
         QLabel *info;
+        QPushButton *connectButton = nullptr;
+        QToolButton *upButton = nullptr;
+        QToolButton *browseLocalButton = nullptr;
+        QToolButton *refreshButton = nullptr;
         QString loadedProfile, loadedPath;
         QVector<Entry> entries;
         bool busy = false;
@@ -33,13 +42,26 @@ class Window : public QMainWindow {
     QJsonArray jobs;
     QTreeWidget *queue;
     QLabel *summary;
+    QLabel *logoLabel = nullptr;
+    QPushButton *compareButton = nullptr;
+    QPushButton *connectionsButton = nullptr;
+    QToolButton *themeButton = nullptr;
+    QPushButton *queueAddButton = nullptr;
+    QPushButton *startQueueButton = nullptr;
+    QPushButton *removeButton = nullptr;
+    QPushButton *retryButton = nullptr;
+    QPushButton *cancelButton = nullptr;
+    QPushButton *clearButton = nullptr;
+    Theme::Mode themeMode = Theme::Mode::System;
     QTimer timer;
     QString configPath;
     int tasks = 0;
     bool polling = false, dispatching = false;
     bool destinationRefreshPending = false;
+    bool applyingTheme = false;
     QString activeDesktop;
     bool comparisonActive = false;
+    void applyTheme();
     QWidget *makePane(Pane &p, const QString &title);
     void manageConnections();
     void editProfile(const QString &id = {});
