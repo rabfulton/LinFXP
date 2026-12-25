@@ -18,6 +18,34 @@ These transfers continue after closing LinFXP. Transfers involving your local
 computer require only SFTP on the remote server; keep the desktop app open.
 Existing destination files are never overwritten.
 
+## Install
+
+### Debian, Ubuntu, and Fedora (`.deb` / `.rpm`)
+
+Download the latest `.deb` or `.rpm` package (and `SHA256SUMS.txt`) from the
+[GitHub Releases](https://github.com/rabfulton/LinFXP/releases) page:
+
+```sh
+# Debian 13+ / Ubuntu 26.04+ (requires libssh 0.11+)
+sudo apt install ./linfxp_*.deb
+
+# Fedora / RPM-based distributions
+sudo dnf install ./linfxp-*.rpm
+```
+
+### Arch-based distributions (AUR)
+
+Install [`linfxp-git`](https://aur.archlinux.org/packages/linfxp-git) from the
+AUR using your preferred AUR helper:
+
+```sh
+yay -S linfxp-git
+# or: paru -S linfxp-git
+```
+
+Remembering passwords requires a desktop Secret Service keyring. Without one,
+uncheck **Remember secret** to keep credentials for the current session only.
+
 ## Build
 
 Install a C++20 compiler, CMake 3.20+, pkg-config, and the development packages
@@ -37,14 +65,11 @@ Optional system installation:
 sudo cmake --install build --prefix /usr/local
 ```
 
-For a pacman-managed installation on Arch-based systems, use `./install.sh`
+For a local pacman-managed build on Arch-based systems, use `./install.sh`
 instead. It builds and tests a fresh package, then asks for sudo authentication
 and installation confirmation. Run it again after source changes to upgrade.
 Build dependencies, including Python 3 and Paramiko for tests, must be installed.
 Run the script as your normal user, not with sudo.
-
-Remembering passwords requires a desktop Secret Service keyring. Without one,
-uncheck **Remember secret** to keep credentials for the current session only.
 
 To build and run tests, also install Qt 6 Test, Python 3, and Paramiko:
 
