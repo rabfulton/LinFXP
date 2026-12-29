@@ -2085,13 +2085,13 @@ void Window::demo() {
     vps.name = "Media server";
     vps.host = "vps.example.net";
     vps.user = "user";
-    vps.path = "/srv/files";
+    vps.path = "/srv/media";
     Profile cabin;
     cabin.id = "demo-cabin";
     cabin.name = "Backup server";
     cabin.host = "cabin.example.net";
     cabin.user = "user";
-    cabin.path = "/srv/downloads";
+    cabin.path = "/backup/media";
     profiles = {vps, cabin};
     refreshProfiles();
     {
@@ -2101,18 +2101,27 @@ void Window::demo() {
     }
     for (Pane *p : {&left, &right}) {
         profileChanged(*p);
-        p->path->setText(p == &left ? vps.path : cabin.path);
+        p->loadedPath = p == &left ? vps.path : cabin.path;
+        p->path->setText(p->loadedPath);
         p->info->setText("Preview — no live connection");
         if (p->browseLocalButton)
             p->browseLocalButton->setEnabled(false);
     }
-    const auto date = QDateTime(QDate(2026, 10, 13), QTime(16, 30)).toSecsSinceEpoch();
-    displayDirectory(left,
-                     {{"Backups", 0, quint32(date), SSH_FILEXFER_TYPE_DIRECTORY},
-                      {"Photos", 0, quint32(date), SSH_FILEXFER_TYPE_DIRECTORY},
-                      {"Projects", 0, quint32(date), SSH_FILEXFER_TYPE_DIRECTORY},
-                      {"archive.tar.zst", 2576980378, quint32(date), SSH_FILEXFER_TYPE_REGULAR}});
-    displayDirectory(right, {{"Downloads", 0, quint32(date - 5400), SSH_FILEXFER_TYPE_DIRECTORY}});
+    const quint32 date = QDateTime(QDate(2026, 10, 13), QTime(16, 30)).toSecsSinceEpoch();
+    const QVector<Entry> shared = {{"Audio", 0, date - 86400, SSH_FILEXFER_TYPE_DIRECTORY},
+                                   {"Photos", 0, date, SSH_FILEXFER_TYPE_DIRECTORY},
+                                   {"Projects", 0, date - 7200, SSH_FILEXFER_TYPE_DIRECTORY},
+                                   {"Video", 0, date - 3600, SSH_FILEXFER_TYPE_DIRECTORY},
+                                   {"catalog.csv", 48000, date - 900, SSH_FILEXFER_TYPE_REGULAR},
+                                   {"poster.png", 3564200, date - 5400, SSH_FILEXFER_TYPE_REGULAR}};
+    displayDirectory(
+        left,
+        shared + QVector<Entry>{{"Design", 0, date - 1800, SSH_FILEXFER_TYPE_DIRECTORY},
+                                {"highlights.mp4", 519045120, date, SSH_FILEXFER_TYPE_REGULAR}});
+    displayDirectory(
+        right,
+        shared + QVector<Entry>{{"Documents", 0, date - 86400, SSH_FILEXFER_TYPE_DIRECTORY},
+                                {"notes.txt", 2700, date - 7200, SSH_FILEXFER_TYPE_REGULAR}});
     auto j = QJsonObject{
         {"id", "preview"},
         {"label", "Photos"},
@@ -2129,5 +2138,5 @@ void Window::demo() {
                                {"offsets", QJsonObject{{"1", 376258176.0}}}}}};
     jobs.append(j);
     renderQueue();
-    statusBar()->showMessage("Interface preview");
+    compareDirectories();
 }
