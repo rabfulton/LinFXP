@@ -263,6 +263,7 @@ Window::Window() {
         sessions = obj["sessions"].toObject();
         paneSelections = obj["panes"].toObject();
         displayedTheme = themeMode = Theme::modeFromString(obj["theme"].toString());
+        foldersFirst = obj["folders_first"].toBool();
         middleEllipsis = obj["middle_ellipsis"].toBool();
     }
     auto central = new QWidget;
@@ -518,6 +519,11 @@ void Window::showSettings() {
     form->addRow("&Theme", theme);
     layout->addLayout(form);
 
+    auto folders = new QCheckBox("Show folders before files");
+    folders->setObjectName("foldersFirst");
+    folders->setChecked(foldersFirst);
+    layout->addWidget(folders);
+
     auto filenames = new QCheckBox("Shorten long filenames in the middle");
     filenames->setObjectName("middleEllipsis");
     filenames->setChecked(middleEllipsis);
@@ -544,7 +550,7 @@ void Window::showSettings() {
     exampleRow->addWidget(fileIcon);
     exampleRow->addWidget(preview, 1);
     exampleRow->addWidget(status);
-    auto previewTheme = [this, theme, fileIcon, filenames] {
+    auto previewTheme = [this, theme, fileIcon, folders, filenames] {
         const auto mode = Theme::modeFromString(theme->currentData().toString());
         if (displayedTheme != mode) {
             displayedTheme = mode;
@@ -552,6 +558,7 @@ void Window::showSettings() {
         }
         theme->setChevronColor(appearance.textMuted);
         // Native check indicators draw from the widget palette even with a stylesheet.
+        folders->setPalette(palette());
         filenames->setPalette(palette());
         fileIcon->setPixmap(Theme::icon(Theme::Icon::File, appearance.primary).pixmap(16, 16));
     };
@@ -567,6 +574,11 @@ void Window::showSettings() {
     if (dialog.exec() != QDialog::Accepted) {
         setThemeMode(themeMode);
         return;
+    }
+    if (foldersFirst != folders->isChecked()) {
+        foldersFirst = folders->isChecked();
+        for (auto tree : {left.tree, right.tree})
+            tree->sortItems(tree->sortColumn(), tree->header()->sortIndicatorOrder());
     }
     if (middleEllipsis != filenames->isChecked()) {
         middleEllipsis = filenames->isChecked();
@@ -1164,7 +1176,8 @@ void Window::renderDirectory(Pane &p) {
         const Entry &entry = p.entries[index];
         if (!p.showHidden && entry.name.startsWith('.'))
             continue;
-        auto item = new DirectoryItem(p.tree);
+        auto item =
+            new DirectoryItem(p.tree, entry.type == SSH_FILEXFER_TYPE_DIRECTORY, foldersFirst);
         item->setSelected(selected.contains(index));
         item->setText(0, entry.name);
         item->setText(1, entry.type == SSH_FILEXFER_TYPE_DIRECTORY ? "Folder" : bytes(entry.size));
@@ -2056,6 +2069,8 @@ void Window::save() {
         panes["destination_local_path"] = right.path->text();
     QJsonObject state{
         {"profiles", connections}, {"jobs", jobs}, {"panes", panes}, {"sessions", sessions}};
+    if (foldersFirst)
+        state["folders_first"] = true;
     if (middleEllipsis)
         state["middle_ellipsis"] = true;
     if (themeMode != Theme::Mode::System)

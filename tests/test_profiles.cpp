@@ -759,6 +759,69 @@ class ConnectionProfileTests : public QObject {
         }
     }
 
+    void foldersFirstKeepsEachPanesSortAndSelection() {
+        Window window;
+        window.timer.stop();
+        const QVector<Entry> entries{{"alpha", 0, 40, SSH_FILEXFER_TYPE_REGULAR},
+                                     {"bravo", 0, 30, SSH_FILEXFER_TYPE_DIRECTORY},
+                                     {"charlie", 5, 20, SSH_FILEXFER_TYPE_REGULAR},
+                                     {"delta", 0, 10, SSH_FILEXFER_TYPE_DIRECTORY}};
+        for (auto pane : {&window.left, &window.right}) {
+            window.displayDirectory(*pane, entries);
+            pane->tree->topLevelItem(0)->setSelected(true);
+        }
+        auto left = window.left.tree;
+        auto right = window.right.tree;
+        right->sortItems(2, Qt::DescendingOrder);
+        auto names = [](FileList *tree) {
+            QStringList result;
+            for (int i = 0; i < tree->topLevelItemCount(); ++i)
+                result.append(tree->topLevelItem(i)->text(0));
+            return result;
+        };
+        auto toggle = [](Window &target, QDialogButtonBox::StandardButton action) {
+            QTimer::singleShot(0, &target, [&] {
+                auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                Q_ASSERT(dialog);
+                auto close = qScopeGuard([dialog] { dialog->reject(); });
+                auto option = dialog->findChild<QCheckBox *>("foldersFirst");
+                QVERIFY(option);
+                QCOMPARE(option->isChecked(), target.foldersFirst);
+                option->click();
+                close.dismiss();
+                dialog->findChild<QDialogButtonBox *>()->button(action)->click();
+            });
+            target.settingsButton->click();
+        };
+        const QStringList mixed{"alpha", "bravo", "charlie", "delta"};
+        const QStringList grouped{"bravo", "delta", "alpha", "charlie"};
+        const QStringList reversed{"delta", "bravo", "charlie", "alpha"};
+        QCOMPARE(names(left), mixed);
+        toggle(window, QDialogButtonBox::Cancel);
+        QCOMPARE(names(left), mixed);
+        toggle(window, QDialogButtonBox::Save);
+        QCOMPARE(names(left), grouped);
+        QCOMPARE(names(right), grouped);
+        QCOMPARE(right->sortColumn(), 2);
+        QCOMPARE(right->header()->sortIndicatorOrder(), Qt::DescendingOrder);
+        for (auto tree : {left, right}) {
+            QCOMPARE(tree->selectedItems().size(), 1);
+            QCOMPARE(tree->selectedItems().first()->text(0), "alpha");
+            for (int column : {0, 1, 2}) {
+                tree->sortItems(column, Qt::AscendingOrder);
+                QCOMPARE(names(tree), column == 2 ? reversed : grouped);
+                tree->sortItems(column, Qt::DescendingOrder);
+                QCOMPARE(names(tree), column == 2 ? grouped : reversed);
+            }
+        }
+        Window reopened;
+        reopened.timer.stop();
+        reopened.displayDirectory(reopened.left, entries);
+        QCOMPARE(names(reopened.left.tree), grouped);
+        toggle(reopened, QDialogButtonBox::Save);
+        QCOMPARE(names(reopened.left.tree), mixed);
+    }
+
     void directoryHeadersSortRawValuesAndReverse() {
         Window window;
         window.timer.stop();

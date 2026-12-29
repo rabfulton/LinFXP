@@ -1,11 +1,22 @@
 #pragma once
 #include <QCollator>
+#include <QHeaderView>
 #include <QTreeWidget>
 
 class DirectoryItem : public QTreeWidgetItem {
+    const bool &foldersFirst;
+
   public:
-    explicit DirectoryItem(QTreeWidget *tree) : QTreeWidgetItem(tree) {}
+    DirectoryItem(QTreeWidget *tree, bool isFolder, const bool &foldersFirst)
+        : QTreeWidgetItem(tree, isFolder ? UserType : Type), foldersFirst(foldersFirst) {}
+
     bool operator<(const QTreeWidgetItem &other) const override {
+        if (foldersFirst && type() != other.type()) {
+            // Qt reverses the comparator for descending sorts. Keep the groups in place.
+            const bool ascending =
+                treeWidget()->header()->sortIndicatorOrder() == Qt::AscendingOrder;
+            return (type() == UserType) == ascending;
+        }
         int column = treeWidget()->sortColumn();
         if (column == 1 || column == 2) {
             auto left = data(column, Qt::UserRole).toULongLong();

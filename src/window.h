@@ -65,6 +65,7 @@ class Window : public QMainWindow {
     Theme::Mode themeMode = Theme::Mode::System;
     Theme::Mode displayedTheme = Theme::Mode::System;
     Theme::Colors appearance;
+    bool foldersFirst = false;
     bool middleEllipsis = false;
     QTimer timer;
     QString configPath;

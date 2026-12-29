@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add **Show folders before files** in Settings for both file panes.
 - Preview themes live in Settings, including eight new colour schemes inspired
   by DeskMD. Transfer status badges, progress bars and icons follow the theme.
 - Optionally shorten long filenames in the middle in both panes and the queue.
