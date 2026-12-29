@@ -9,6 +9,7 @@
 #include <QHeaderView>
 #include <QJsonDocument>
 #include <QListWidget>
+#include <QPainter>
 #include <QPushButton>
 #include <QScopeGuard>
 #include <QStatusBar>
@@ -45,7 +46,7 @@ class ConnectionProfileTests : public QObject {
         to.host = "cabin.example.net";
         to.user = "test";
         window.profiles = {from, to};
-        window.refreshProfiles(&window.destination, to.id);
+        window.refreshProfiles(&window.right, to.id);
         window.queueManifest(manifest(), from, to, "/downloads", "folder");
         return to;
     }
@@ -79,33 +80,191 @@ class ConnectionProfileTests : public QObject {
         qputenv("XDG_DATA_HOME", (directory->path() + "/data").toUtf8());
     }
 
+    void settingsPreviewCancelAndPersistence() {
+        Window window;
+        window.timer.stop();
+        QCOMPARE(window.themeMode, Theme::Mode::System);
+        QVERIFY(!window.middleEllipsis);
+        QVERIFY(!window.settingsButton->icon().isNull());
+        auto edit = [](Window &target, const QString &mode, bool shorten,
+                       QDialogButtonBox::StandardButton action) {
+            QTimer::singleShot(0, &target, [&] {
+                auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                Q_ASSERT(dialog);
+                auto close = qScopeGuard([dialog] { dialog->reject(); });
+                QCOMPARE(dialog->objectName(), "settingsDialog");
+                auto theme = dialog->findChild<QComboBox *>("themeSelector");
+                auto filenames = dialog->findChild<QCheckBox *>("middleEllipsis");
+                auto preview = dialog->findChild<QLabel *>("filenamePreview");
+                auto controls = dialog->findChild<QDialogButtonBox *>();
+                QVERIFY(theme && filenames && preview && controls);
+                QCOMPARE(theme->currentData().toString(), Theme::modeToString(target.themeMode));
+                QCOMPARE(filenames->isChecked(), target.middleEllipsis);
+                QCOMPARE(preview->text().endsWith(".zip"), target.middleEllipsis);
+                theme->setCurrentIndex(theme->findData(mode));
+                filenames->setChecked(shorten);
+                QVERIFY(preview->text().startsWith("Backup"));
+                QCOMPARE(preview->text().endsWith(".zip"), shorten);
+                close.dismiss();
+                controls->button(action)->click();
+            });
+            target.settingsButton->click();
+        };
+        edit(window, "light", true, QDialogButtonBox::Cancel);
+        QCOMPARE(window.themeMode, Theme::Mode::System);
+        QVERIFY(!window.middleEllipsis);
+        edit(window, "dark", true, QDialogButtonBox::Save);
+        QCOMPARE(window.themeMode, Theme::Mode::Dark);
+        QVERIFY(window.middleEllipsis);
+        Window reopened;
+        reopened.timer.stop();
+        QCOMPARE(reopened.themeMode, Theme::Mode::Dark);
+        QVERIFY(reopened.middleEllipsis);
+        edit(reopened, "light", true, QDialogButtonBox::Save);
+        QCOMPARE(reopened.themeMode, Theme::Mode::Light);
+        edit(reopened, "system", false, QDialogButtonBox::Save);
+        Window reset;
+        QCOMPARE(reset.themeMode, Theme::Mode::System);
+        QVERIFY(!reset.middleEllipsis);
+    }
+
+    void shorteningOnlyChangesDisplayedFilenames() {
+        Window window;
+        window.timer.stop();
+        queueFixture(window);
+        const QString name = "Backup_Photos_Family_Holiday_2026.zip";
+        for (auto pane : {&window.left, &window.right})
+            window.displayDirectory(*pane, {{name, 1024, 42, SSH_FILEXFER_TYPE_REGULAR}});
+        window.queue->topLevelItem(0)->setText(0, name);
+        window.show();
+        QApplication::processEvents();
+        for (auto tree : {window.left.tree, window.right.tree, window.queue}) {
+            auto render = [tree](int column) {
+                QStyleOptionViewItem option;
+                option.initFrom(tree);
+                option.widget = tree;
+                option.rect = QRect(0, 0, 130, 32);
+                option.textElideMode = Qt::ElideRight;
+                QImage image(option.rect.size(), QImage::Format_ARGB32_Premultiplied);
+                image.fill(Qt::transparent);
+                QPainter painter(&image);
+                auto index = tree->model()->index(0, column);
+                tree->itemDelegateForIndex(index)->paint(&painter, option, index);
+                painter.end();
+                return image;
+            };
+            window.middleEllipsis = false;
+            auto original = render(0);
+            auto metadata = render(1);
+            window.middleEllipsis = true;
+            QVERIFY(render(0) != original);
+            QCOMPARE(render(1), metadata);
+            QCOMPARE(tree->topLevelItem(0)->text(0), name);
+        }
+    }
+
+    void connectionPlaceholderAndAutomaticLocalListing() {
+        Window window;
+        window.timer.stop();
+        for (auto label : window.findChildren<QLabel *>())
+            QVERIFY(label->text() != "LEFT" && label->text() != "RIGHT");
+        for (auto pane : {&window.left, &window.right}) {
+            QCOMPARE(pane->profile->currentIndex(), -1);
+            QCOMPARE(pane->profile->placeholderText(), "Select a connection…");
+            QCOMPARE(pane->profile->findText("Select a connection…"), -1);
+            QVERIFY(pane->profile->findData("__manage__") >= 0);
+            QVERIFY(!pane->connectButton->isEnabled());
+            pane->profile->setCurrentIndex(pane->profile->findData("__local__"));
+            QVERIFY(pane->connectButton->isHidden());
+            QTRY_VERIFY(pane->ready());
+            QCOMPARE(pane->loadedPath, QFileInfo(QDir::homePath()).canonicalFilePath());
+        }
+        enterProfile(window, window.left, false, "Server", "server.example.net");
+        QVERIFY(!window.left.connectButton->isHidden());
+        QVERIFY(window.left.connectButton->isEnabled());
+        QVERIFY(window.left.loadedPath.isEmpty());
+        QCOMPARE(window.tasks, 0);
+    }
+
+    void hiddenFilesAreFilteredBeforeSelectionAndRememberedPerPane() {
+        const QString path = directory->path() + "/listing";
+        const QString target = directory->path() + "/target";
+        QVERIFY(QDir().mkpath(path + "/.config"));
+        QVERIFY(QDir().mkpath(target));
+        for (auto name : {"/.hidden", "/visible.txt"}) {
+            QFile file(path + name);
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            file.write("data");
+        }
+        Window window;
+        window.timer.stop();
+        window.restoreSession({{"left_profile", "__local__"},
+                               {"left_path", path},
+                               {"right_profile", "__local__"},
+                               {"right_path", target}});
+        QTRY_VERIFY(window.left.ready() && window.right.ready());
+        auto tree = window.left.tree;
+        QCOMPARE(tree->topLevelItemCount(), 1);
+        QCOMPARE(tree->topLevelItem(0)->text(0), "visible.txt");
+        tree->sortItems(1, Qt::DescendingOrder);
+        window.compareDirectories();
+        QMenu menu;
+        window.directoryActions(menu, window.left);
+        auto hidden = menu.findChild<QAction *>("contextShowHidden");
+        QVERIFY(hidden && hidden->isCheckable() && !hidden->isChecked());
+        hidden->trigger();
+        QVERIFY(!window.comparisonActive);
+        QCOMPARE(window.tasks, 0);
+        QCOMPARE(tree->topLevelItemCount(), 3);
+        QVERIFY(window.left.info->text().startsWith("3 items"));
+        tree->selectAll();
+        hidden->trigger();
+        QCOMPARE(tree->topLevelItemCount(), 1);
+        QCOMPARE(tree->selectedItems().size(), 1);
+        QCOMPARE(tree->header()->sortIndicatorSection(), 1);
+        QCOMPARE(tree->header()->sortIndicatorOrder(), Qt::DescendingOrder);
+        window.addToQueue(window.left);
+        QTRY_COMPARE(window.tasks, 0);
+        QCOMPARE(window.queue->topLevelItemCount(), 1);
+        QCOMPARE(window.queue->topLevelItem(0)->text(0), "visible.txt");
+        hidden->trigger();
+        QCOMPARE(tree->selectedItems().size(), 1);
+        Window reopened;
+        reopened.timer.stop();
+        QTRY_VERIFY(reopened.left.ready() && reopened.right.ready());
+        QCOMPARE(reopened.left.loadedPath, path);
+        QCOMPARE(reopened.left.tree->topLevelItemCount(), 3);
+        QVERIFY(reopened.left.showHidden);
+        QVERIFY(!reopened.right.showHidden);
+    }
+
     void newDestinationPreservesConnectedSource() {
         Window window;
         window.timer.stop();
-        QCOMPARE(window.source.profile->currentData().toString(), QString{});
-        QCOMPARE(window.destination.profile->currentData().toString(), QString{});
-        enterProfile(window, window.source, true, "VPS", "vps.example.net");
-        QString sourceId = window.selectedProfile(window.source).id;
-        QCOMPARE(window.destination.profile->currentData().toString(), QString{});
+        QCOMPARE(window.left.profile->currentData().toString(), QString{});
+        QCOMPARE(window.right.profile->currentData().toString(), QString{});
+        enterProfile(window, window.left, true, "VPS", "vps.example.net");
+        QString sourceId = window.selectedProfile(window.left).id;
+        QCOMPARE(window.right.profile->currentData().toString(), QString{});
 
         // Creating a destination connection must preserve an opened source listing.
-        window.source.loadedProfile = sourceId;
-        window.source.loadedPath = "/srv/files";
-        window.source.path->setText("/srv/files");
-        new QTreeWidgetItem(window.source.tree, {"Keep this listing"});
-        int generation = window.source.generation;
-        enterProfile(window, window.destination, true, "Cabin", "cabin.example.net");
+        window.left.loadedProfile = sourceId;
+        window.left.loadedPath = "/srv/files";
+        window.left.path->setText("/srv/files");
+        new QTreeWidgetItem(window.left.tree, {"Keep this listing"});
+        int generation = window.left.generation;
+        enterProfile(window, window.right, true, "Cabin", "cabin.example.net");
 
         QCOMPARE(window.profiles.size(), 2);
-        QCOMPARE(window.selectedProfile(window.source).id, sourceId);
-        QCOMPARE(window.selectedProfile(window.source).host, "vps.example.net");
-        QCOMPARE(window.selectedProfile(window.destination).host, "cabin.example.net");
-        QVERIFY(window.selectedProfile(window.destination).id != sourceId);
-        QCOMPARE(window.source.loadedProfile, sourceId);
-        QCOMPARE(window.source.loadedPath, "/srv/files");
-        QCOMPARE(window.source.tree->topLevelItemCount(), 1);
-        QCOMPARE(window.source.generation, generation);
-        QCOMPARE(window.source.path->text(), "/srv/files");
+        QCOMPARE(window.selectedProfile(window.left).id, sourceId);
+        QCOMPARE(window.selectedProfile(window.left).host, "vps.example.net");
+        QCOMPARE(window.selectedProfile(window.right).host, "cabin.example.net");
+        QVERIFY(window.selectedProfile(window.right).id != sourceId);
+        QCOMPARE(window.left.loadedProfile, sourceId);
+        QCOMPARE(window.left.loadedPath, "/srv/files");
+        QCOMPARE(window.left.tree->topLevelItemCount(), 1);
+        QCOMPARE(window.left.generation, generation);
+        QCOMPARE(window.left.path->text(), "/srv/files");
     }
 
     void connectionsDialogCreatesEditsAndAssignsWithoutImplicitPaneChanges() {
@@ -121,8 +280,8 @@ class ConnectionProfileTests : public QObject {
             auto list = dialog->findChild<QListWidget *>("savedConnections");
             auto create = dialog->findChild<QPushButton *>("newConnection");
             auto edit = dialog->findChild<QPushButton *>("editConnection");
-            auto useSource = dialog->findChild<QPushButton *>("useConnectionSource");
-            auto useDestination = dialog->findChild<QPushButton *>("useConnectionDestination");
+            auto useSource = dialog->findChild<QPushButton *>("useConnectionLeft");
+            auto useDestination = dialog->findChild<QPushButton *>("useConnectionRight");
             QVERIFY(list && create && edit && useSource && useDestination);
             QVERIFY(!edit->isEnabled());
             QVERIFY(!useSource->isEnabled());
@@ -131,31 +290,31 @@ class ConnectionProfileTests : public QObject {
             create->click();
             QCOMPARE(list->count(), 1);
             QCOMPARE(window.profiles.size(), 1);
-            QCOMPARE(window.source.profile->currentData().toString(), QString{});
-            QCOMPARE(window.destination.profile->currentData().toString(), QString{});
+            QCOMPARE(window.left.profile->currentData().toString(), QString{});
+            QCOMPARE(window.right.profile->currentData().toString(), QString{});
             QVERIFY(edit->isEnabled());
             useSource->click();
-            QString sourceId = window.selectedProfile(window.source).id;
-            window.source.loadedPath = "/source";
-            window.source.loadedProfile = sourceId;
-            window.displayDirectory(window.source, {{"keep", 1, 1, SSH_FILEXFER_TYPE_REGULAR}});
+            QString sourceId = window.selectedProfile(window.left).id;
+            window.left.loadedPath = "/source";
+            window.left.loadedProfile = sourceId;
+            window.displayDirectory(window.left, {{"keep", 1, 1, SSH_FILEXFER_TYPE_REGULAR}});
             scheduleProfileDetails(window, "Cabin", "cabin.example.net");
             create->click();
             QCOMPARE(list->count(), 2);
-            QCOMPARE(window.selectedProfile(window.source).id, sourceId);
-            QCOMPARE(window.destination.profile->currentData().toString(), QString{});
+            QCOMPARE(window.selectedProfile(window.left).id, sourceId);
+            QCOMPARE(window.right.profile->currentData().toString(), QString{});
             useDestination->click();
-            QString destinationId = window.selectedProfile(window.destination).id;
+            QString destinationId = window.selectedProfile(window.right).id;
             QVERIFY(destinationId != sourceId);
             scheduleProfileDetails(window, "Updated cabin", "updated.example.net");
             edit->click();
             QCOMPARE(window.profiles.size(), 2);
             QCOMPARE(list->currentItem()->data(Qt::UserRole).toString(), destinationId);
             QVERIFY(list->currentItem()->text().contains("Updated cabin"));
-            QCOMPARE(window.selectedProfile(window.destination).host, "updated.example.net");
-            QCOMPARE(window.selectedProfile(window.source).host, "vps.example.net");
-            QCOMPARE(window.source.tree->topLevelItemCount(), 1);
-            QCOMPARE(window.source.loadedPath, "/source");
+            QCOMPARE(window.selectedProfile(window.right).host, "updated.example.net");
+            QCOMPARE(window.selectedProfile(window.left).host, "vps.example.net");
+            QCOMPARE(window.left.tree->topLevelItemCount(), 1);
+            QCOMPARE(window.left.loadedPath, "/source");
             QTimer::singleShot(0, &window, [] {
                 auto editor = qobject_cast<QDialog *>(QApplication::activeModalWidget());
                 Q_ASSERT(editor);
@@ -165,21 +324,21 @@ class ConnectionProfileTests : public QObject {
             QCOMPARE(list->count(), 2);
             QCOMPARE(list->currentItem()->data(Qt::UserRole).toString(), destinationId);
         });
-        window.findChild<QPushButton *>("manageConnections")->click();
+        window.left.profile->setCurrentIndex(window.left.profile->findData("__manage__"));
     }
 
     void editingSharedSavedConnectionUpdatesBothPanes() {
         Window window;
         window.timer.stop();
-        enterProfile(window, window.source, false, "VPS", "vps.example.net");
-        QString id = window.selectedProfile(window.source).id;
-        window.destination.profile->setCurrentIndex(window.destination.profile->findData(id));
-        enterProfile(window, window.destination, true, "Updated VPS", "updated.example.net");
+        enterProfile(window, window.left, false, "VPS", "vps.example.net");
+        QString id = window.selectedProfile(window.left).id;
+        window.right.profile->setCurrentIndex(window.right.profile->findData(id));
+        enterProfile(window, window.right, true, "Updated VPS", "updated.example.net");
         QCOMPARE(window.profiles.size(), 1);
-        QCOMPARE(window.selectedProfile(window.source).id, id);
-        QCOMPARE(window.selectedProfile(window.source).host, "updated.example.net");
-        QCOMPARE(window.selectedProfile(window.destination).id, id);
-        QCOMPARE(window.selectedProfile(window.destination).host, "updated.example.net");
+        QCOMPARE(window.selectedProfile(window.left).id, id);
+        QCOMPARE(window.selectedProfile(window.left).host, "updated.example.net");
+        QCOMPARE(window.selectedProfile(window.right).id, id);
+        QCOMPARE(window.selectedProfile(window.right).host, "updated.example.net");
     }
 
     void selectionsSurviveRestartWithoutRewritingLegacyProfiles() {
@@ -187,27 +346,27 @@ class ConnectionProfileTests : public QObject {
         {
             Window window;
             window.timer.stop();
-            enterProfile(window, window.destination, false, "Cabin", "cabin.example.net");
-            QCOMPARE(window.source.profile->currentData().toString(), QString{});
-            enterProfile(window, window.source, false, "VPS", "vps.example.net");
-            sourceId = window.selectedProfile(window.source).id;
-            destinationId = window.selectedProfile(window.destination).id;
+            enterProfile(window, window.right, false, "Cabin", "cabin.example.net");
+            QCOMPARE(window.left.profile->currentData().toString(), QString{});
+            enterProfile(window, window.left, false, "VPS", "vps.example.net");
+            sourceId = window.selectedProfile(window.left).id;
+            destinationId = window.selectedProfile(window.right).id;
             window.save();
         }
         Window reopened;
         reopened.timer.stop();
-        QCOMPARE(reopened.selectedProfile(reopened.source).id, sourceId);
-        QCOMPARE(reopened.selectedProfile(reopened.destination).id, destinationId);
+        QCOMPARE(reopened.selectedProfile(reopened.left).id, sourceId);
+        QCOMPARE(reopened.selectedProfile(reopened.right).id, destinationId);
         QCOMPARE(reopened.profiles.size(), 2);
-        QVERIFY(reopened.source.profile->findData(destinationId) > 0);
-        QVERIFY(reopened.destination.profile->findData(sourceId) > 0);
+        QVERIFY(reopened.left.profile->findData(destinationId) > 0);
+        QVERIFY(reopened.right.profile->findData(sourceId) > 0);
     }
 
     void changingConnectionKeepsRecoverableBackup() {
         Window window;
         window.timer.stop();
-        enterProfile(window, window.source, false, "VPS", "vps.example.net");
-        enterProfile(window, window.source, true, "Updated VPS", "new-vps.example.net");
+        enterProfile(window, window.left, false, "VPS", "vps.example.net");
+        enterProfile(window, window.left, true, "Updated VPS", "new-vps.example.net");
         auto backups = QDir(QFileInfo(window.configPath).absolutePath())
                            .entryList({"connections-*.json.bak"}, QDir::Files);
         QVERIFY(!backups.isEmpty());
@@ -242,10 +401,10 @@ class ConnectionProfileTests : public QObject {
         window.timer.stop();
         QCOMPARE(window.profiles.size(), 1);
         QCOMPARE(window.profiles.front().host, "cabin.example.net");
-        QCOMPARE(window.source.profile->currentData().toString(), QString{});
-        QCOMPARE(window.destination.profile->currentData().toString(), QString{});
-        QVERIFY(window.source.profile->findData(cabin.id) > 0);
-        QVERIFY(window.destination.profile->findData(cabin.id) > 0);
+        QCOMPARE(window.left.profile->currentData().toString(), QString{});
+        QCOMPARE(window.right.profile->currentData().toString(), QString{});
+        QVERIFY(window.left.profile->findData(cabin.id) > 0);
+        QVERIFY(window.right.profile->findData(cabin.id) > 0);
         QVERIFY(state.open(QIODevice::ReadOnly));
         QCOMPARE(state.readAll(), original);
     }
@@ -253,7 +412,7 @@ class ConnectionProfileTests : public QObject {
     void demoDoesNotWriteProfiles() {
         Window window;
         window.timer.stop();
-        enterProfile(window, window.source, false, "Real VPS", "real.example.net");
+        enterProfile(window, window.left, false, "Real VPS", "real.example.net");
         QFile state(window.configPath);
         QVERIFY(state.open(QIODevice::ReadOnly));
         QByteArray before = state.readAll();
@@ -266,27 +425,26 @@ class ConnectionProfileTests : public QObject {
     void compareListingsByExactNameOnly() {
         Window window;
         window.timer.stop();
-        window.source.loadedPath = "/source";
-        window.destination.loadedPath = "/destination";
-        window.displayDirectory(window.source,
+        window.left.loadedPath = "/source";
+        window.right.loadedPath = "/destination";
+        window.displayDirectory(window.left,
                                 {{"shared", 10, 1, SSH_FILEXFER_TYPE_REGULAR},
                                  {"folder", 0, 1, SSH_FILEXFER_TYPE_DIRECTORY},
                                  {"Source only", 3, 1, SSH_FILEXFER_TYPE_REGULAR},
                                  {"Case", 4, 1, SSH_FILEXFER_TYPE_REGULAR},
                                  {QString::fromUtf8("café.txt"), 5, 1, SSH_FILEXFER_TYPE_REGULAR}});
         window.displayDirectory(
-            window.destination,
-            {{"shared", 999, 99, SSH_FILEXFER_TYPE_DIRECTORY},
-             {"folder", 500, 99, SSH_FILEXFER_TYPE_REGULAR},
-             {"Destination only", 3, 1, SSH_FILEXFER_TYPE_REGULAR},
-             {"case", 4, 1, SSH_FILEXFER_TYPE_REGULAR},
-             {QString::fromUtf8("café.txt"), 20, 99, SSH_FILEXFER_TYPE_REGULAR}});
+            window.right, {{"shared", 999, 99, SSH_FILEXFER_TYPE_DIRECTORY},
+                           {"folder", 500, 99, SSH_FILEXFER_TYPE_REGULAR},
+                           {"Destination only", 3, 1, SSH_FILEXFER_TYPE_REGULAR},
+                           {"case", 4, 1, SSH_FILEXFER_TYPE_REGULAR},
+                           {QString::fromUtf8("café.txt"), 20, 99, SSH_FILEXFER_TYPE_REGULAR}});
         auto compare = window.findChild<QPushButton *>("compareDirectories");
         QVERIFY(compare);
         compare->click();
         QVERIFY(window.comparisonActive);
-        QVERIFY(window.statusBar()->currentMessage().contains("2 source-only, 2 destination-only"));
-        for (auto pane : {&window.source, &window.destination}) {
+        QVERIFY(window.statusBar()->currentMessage().contains("2 left-only, 2 right-only"));
+        for (auto pane : {&window.left, &window.right}) {
             pane->tree->sortItems(1, Qt::DescendingOrder);
             for (int row = 0; row < pane->tree->topLevelItemCount(); ++row) {
                 auto item = pane->tree->topLevelItem(row);
@@ -299,14 +457,14 @@ class ConnectionProfileTests : public QObject {
             }
         }
         compare->click();
-        QVERIFY(window.statusBar()->currentMessage().contains("2 source-only, 2 destination-only"));
-        window.displayDirectory(window.destination, {});
+        QVERIFY(window.statusBar()->currentMessage().contains("2 left-only, 2 right-only"));
+        window.displayDirectory(window.right, {});
         QVERIFY(!window.comparisonActive);
-        for (int row = 0; row < window.source.tree->topLevelItemCount(); ++row)
-            QVERIFY(!window.source.tree->topLevelItem(row)->data(0, Qt::BackgroundRole).isValid());
+        for (int row = 0; row < window.left.tree->topLevelItemCount(); ++row)
+            QVERIFY(!window.left.tree->topLevelItem(row)->data(0, Qt::BackgroundRole).isValid());
         compare->click();
-        QVERIFY(window.statusBar()->currentMessage().contains("5 source-only, 0 destination-only"));
-        window.profileChanged(window.source);
+        QVERIFY(window.statusBar()->currentMessage().contains("5 left-only, 0 right-only"));
+        window.profileChanged(window.left);
         QVERIFY(!window.comparisonActive);
     }
 
@@ -315,19 +473,19 @@ class ConnectionProfileTests : public QObject {
         window.timer.stop();
         window.compareDirectories();
         QVERIFY(!window.comparisonActive);
-        window.source.loadedPath = "/empty-source";
-        window.destination.loadedPath = "/empty-destination";
+        window.left.loadedPath = "/empty-source";
+        window.right.loadedPath = "/empty-destination";
         window.compareDirectories();
         QVERIFY(window.comparisonActive);
-        QVERIFY(window.statusBar()->currentMessage().contains("0 source-only, 0 destination-only"));
-        window.source.busy = true;
+        QVERIFY(window.statusBar()->currentMessage().contains("0 left-only, 0 right-only"));
+        window.left.busy = true;
         window.compareDirectories();
         QVERIFY(!window.comparisonActive);
-        window.source.busy = false;
-        window.destination.busy = true;
+        window.left.busy = false;
+        window.right.busy = true;
         window.compareDirectories();
         QVERIFY(!window.comparisonActive);
-        window.destination.busy = false;
+        window.right.busy = false;
     }
 
     void directoryMetadataStaysAtRightEdgeWhileNameExpands() {
@@ -335,12 +493,12 @@ class ConnectionProfileTests : public QObject {
         window.timer.stop();
         window.show();
         QApplication::processEvents();
-        for (auto pane : {&window.source, &window.destination}) {
+        for (auto pane : {&window.left, &window.right}) {
             window.displayDirectory(
                 *pane, {{QString(100, 'x'), 1024, 1700000100, SSH_FILEXFER_TYPE_REGULAR}});
             auto header = pane->tree->header();
             QVERIFY(!header->stretchLastSection());
-            QCOMPARE(header->sectionResizeMode(0), QHeaderView::Stretch);
+            QCOMPARE(header->sectionResizeMode(0), QHeaderView::Interactive);
             for (int column : {1, 2}) {
                 QCOMPARE(header->sectionResizeMode(column), QHeaderView::Interactive);
                 QVERIFY(pane->tree->headerItem()->textAlignment(column) & Qt::AlignRight);
@@ -351,16 +509,166 @@ class ConnectionProfileTests : public QObject {
             QApplication::processEvents();
             QCOMPARE(header->sectionSize(0), nameWidth - 20);
         }
-        int sourceNameWidth = window.source.tree->columnWidth(0);
-        int destinationNameWidth = window.destination.tree->columnWidth(0);
+        int sourceNameWidth = window.left.tree->columnWidth(0);
+        int destinationNameWidth = window.right.tree->columnWidth(0);
         window.resize(window.width() + 400, window.height());
         QApplication::processEvents();
-        QVERIFY(window.source.tree->columnWidth(0) > sourceNameWidth);
-        QVERIFY(window.destination.tree->columnWidth(0) > destinationNameWidth);
-        for (auto pane : {&window.source, &window.destination}) {
+        QVERIFY(window.left.tree->columnWidth(0) > sourceNameWidth);
+        QVERIFY(window.right.tree->columnWidth(0) > destinationNameWidth);
+        for (auto pane : {&window.left, &window.right}) {
             auto header = pane->tree->header();
             QCOMPARE(header->sectionViewportPosition(2) + header->sectionSize(2),
                      pane->tree->viewport()->width());
+        }
+    }
+
+    void queueWidthsFitAndRespectManualResizing() {
+        Window window;
+        window.timer.stop();
+        queueFixture(window);
+        window.show();
+        QApplication::processEvents();
+        auto tree = window.queue;
+        auto header = tree->header();
+        QVERIFY(!header->stretchLastSection());
+        for (int column = 0; column < tree->columnCount(); ++column)
+            QCOMPARE(header->sectionResizeMode(column), QHeaderView::Interactive);
+        QCOMPARE(header->length(), tree->viewport()->width());
+        QCOMPARE(tree->topLevelItem(0)->toolTip(0), "folder/a.txt");
+        QCOMPARE(tree->topLevelItem(0)->text(1), "VPS → Cabin");
+        int oldName = tree->columnWidth(0);
+        int oldMethod = tree->columnWidth(5);
+        window.resize(window.width() + 300, window.height());
+        QApplication::processEvents();
+        QCOMPARE(tree->columnWidth(0), oldName + 300);
+        QCOMPARE(tree->columnWidth(5), oldMethod);
+        for (int column : {1, 0}) {
+            int width = header->sectionSize(column);
+            QPoint handle(header->sectionViewportPosition(column) + width - 1,
+                          header->height() / 2);
+            QPoint end = handle - QPoint(20, 0);
+            QTest::mousePress(header->viewport(), Qt::LeftButton, Qt::NoModifier, handle);
+            QTest::mouseMove(header->viewport(), end);
+            QTest::mouseRelease(header->viewport(), Qt::LeftButton, Qt::NoModifier, end);
+            QCOMPARE(header->sectionViewportPosition(column) + header->sectionSize(column),
+                     end.x() + 1);
+            window.renderQueue();
+            QCOMPARE(header->sectionSize(column), width - 20);
+        }
+        QTimer::singleShot(0, &window, [] {
+            auto menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+            Q_ASSERT(menu);
+            menu->actions().first()->trigger();
+            menu->close();
+        });
+        header->customContextMenuRequested(QPoint(20, 5));
+        QCOMPARE(header->length(), tree->viewport()->width());
+        QCOMPARE(tree->columnWidth(0), oldName + 300);
+    }
+
+    void rightClickQueuesFromEitherPaneAndRefreshesBothTargets() {
+        Window window;
+        window.timer.stop();
+        const QString a = directory->path() + "/a", b = directory->path() + "/b";
+        for (const auto &path : {a, b}) {
+            QVERIFY(QDir().mkpath(path));
+            QFile file(path + "/" + path.right(1) + ".txt");
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            file.write("test");
+        }
+        for (auto pane : {&window.left, &window.right}) {
+            pane->profile->setCurrentIndex(pane->profile->findData("__local__"));
+            window.browse(*pane, pane == &window.left ? a : b);
+        }
+        QTRY_COMPARE(window.tasks, 0);
+        window.show();
+        QApplication::processEvents();
+        for (auto pane : {&window.left, &window.right}) {
+            auto tree = pane->tree;
+            QTimer::singleShot(0, &window, [&] {
+                auto menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+                Q_ASSERT(menu);
+                auto close = qScopeGuard([menu] { menu->close(); });
+                auto enqueue = menu->findChild<QAction *>("contextQueue");
+                QVERIFY(enqueue && enqueue->isEnabled());
+                QCOMPARE(enqueue->text(), "Queue selected");
+                enqueue->trigger();
+            });
+            tree->customContextMenuRequested(tree->visualItemRect(tree->topLevelItem(0)).center());
+            QTRY_COMPARE(window.tasks, 0);
+            auto job = window.jobs.last().toObject();
+            QCOMPARE(job["source_directory"].toString(), pane->loadedPath);
+            QCOMPARE(job["destination"].toString(), window.otherPane(*pane).loadedPath);
+            QCOMPARE(window.queuedSourceItems(*pane).size(), 1);
+        }
+        QCOMPARE(window.jobs.size(), 2);
+        QCOMPARE(window.activePane, &window.right);
+        QVERIFY(window.queueAddButton->text().contains("←"));
+        window.startQueue();
+        QTRY_COMPARE(window.tasks, 0);
+        for (auto pane : {&window.left, &window.right}) {
+            QCOMPARE(pane->tree->topLevelItemCount(), 2);
+            QVERIFY(QFile::exists(pane->loadedPath + "/a.txt"));
+            QVERIFY(QFile::exists(pane->loadedPath + "/b.txt"));
+        }
+    }
+
+    void savedSessionReopensFoldersWithoutChangingQueue() {
+        const auto a = directory->path() + "/one", b = directory->path() + "/two";
+        QVERIFY(QDir().mkpath(a));
+        QVERIFY(QDir().mkpath(b));
+        QJsonArray jobs;
+        {
+            Window window;
+            window.timer.stop();
+            queueFixture(window);
+            jobs = window.jobs;
+            for (auto pane : {&window.left, &window.right}) {
+                pane->profile->setCurrentIndex(pane->profile->findData("__local__"));
+                window.browse(*pane, pane == &window.left ? a : b);
+            }
+            QTRY_COMPARE(window.tasks, 0);
+            QTimer::singleShot(0, &window, [&] {
+                auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                Q_ASSERT(dialog);
+                auto close = qScopeGuard([dialog] { dialog->reject(); });
+                auto store = dialog->findChild<QPushButton *>("saveSession");
+                QVERIFY(!store->isEnabled());
+                dialog->findChild<QLineEdit *>("sessionName")->setText("Regular pair");
+                QVERIFY(store->isEnabled());
+                store->click();
+                QCOMPARE(dialog->findChild<QListWidget *>("savedSessions")->count(), 1);
+            });
+            window.sessionsButton->click();
+            QCOMPARE(window.sessions.value("Regular pair").toObject().size(), 4);
+            window.left.profile->setCurrentIndex(-1);
+            window.right.profile->setCurrentIndex(-1);
+        }
+        Window reopened;
+        reopened.timer.stop();
+        QCOMPARE(reopened.sessions.size(), 1);
+        QVERIFY(reopened.left.loadedPath.isEmpty());
+        QTimer::singleShot(0, &reopened, [] {
+            auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            Q_ASSERT(dialog);
+            dialog->findChild<QPushButton *>("openSession")->click();
+        });
+        reopened.sessionsButton->click();
+        QTRY_COMPARE(reopened.tasks, 0);
+        QCOMPARE(reopened.left.loadedPath, a);
+        QCOMPARE(reopened.right.loadedPath, b);
+        QCOMPARE(reopened.jobs, jobs);
+        for (auto pane : {&reopened.left, &reopened.right}) {
+            int generation = pane->generation;
+            QTimer::singleShot(0, &reopened, [] {
+                auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                Q_ASSERT(dialog);
+                dialog->reject();
+                QCOMPARE(dialog->objectName(), "connectionsDialog");
+            });
+            pane->profile->setCurrentIndex(pane->profile->findData("__manage__"));
+            QCOMPARE(pane->generation, generation);
+            QVERIFY(pane->ready());
         }
     }
 
@@ -371,7 +679,7 @@ class ConnectionProfileTests : public QObject {
         QVector<Entry> entries{{"zeta", 2048, 1700000300, SSH_FILEXFER_TYPE_REGULAR},
                                {"alpha", 10240, 1700000100, SSH_FILEXFER_TYPE_REGULAR},
                                {"beta", 100, 1700000200, SSH_FILEXFER_TYPE_REGULAR}};
-        for (auto pane : {&window.source, &window.destination}) {
+        for (auto pane : {&window.left, &window.right}) {
             window.displayDirectory(*pane, entries);
             QCOMPARE(pane->tree->topLevelItem(0)->text(0), "alpha");
             auto header = pane->tree->header();
@@ -444,7 +752,7 @@ class ConnectionProfileTests : public QObject {
         }
         QVERIFY(!window.statusBar()->currentMessage().contains("cabin"));
         QMenu emptySource, emptyQueue;
-        window.directoryActions(emptySource, window.source);
+        window.directoryActions(emptySource, window.left);
         window.queueActions(emptyQueue);
         QVERIFY(!emptySource.findChild<QAction *>("contextQueue")->isEnabled());
         QVERIFY(!emptySource.findChild<QAction *>("contextDequeueSource")->isEnabled());
@@ -466,20 +774,20 @@ class ConnectionProfileTests : public QObject {
         Window window;
         window.timer.stop();
         auto to = queueFixture(window);
-        window.source.profile->setCurrentIndex(window.source.profile->findData("source"));
-        auto from = window.selectedProfile(window.source);
-        window.source.loadedProfile = from.id;
-        window.source.loadedPath = "/folder/sub";
-        window.source.path->setText(window.source.loadedPath);
-        window.displayDirectory(window.source, {{"b.txt", 1, 1, SSH_FILEXFER_TYPE_REGULAR}});
+        window.left.profile->setCurrentIndex(window.left.profile->findData("source"));
+        auto from = window.selectedProfile(window.left);
+        window.left.loadedProfile = from.id;
+        window.left.loadedPath = "/folder/sub";
+        window.left.path->setText(window.left.loadedPath);
+        window.displayDirectory(window.left, {{"b.txt", 1, 1, SSH_FILEXFER_TYPE_REGULAR}});
         // Identical names on another server must never be dequeued.
         auto other = from;
         other.id = "other-source";
         other.host = "other.example.net";
         window.queueManifest(manifest(), other, to, "/other", "other source");
-        window.source.tree->topLevelItem(0)->setSelected(true);
+        window.left.tree->topLevelItem(0)->setSelected(true);
         QMenu single;
-        window.directoryActions(single, window.source);
+        window.directoryActions(single, window.left);
         auto dequeue = single.findChild<QAction *>("contextDequeueSource");
         QVERIFY(dequeue->isEnabled());
         single.findChild<QAction *>("contextCopyPaths")->trigger();
@@ -488,23 +796,23 @@ class ConnectionProfileTests : public QObject {
         QCOMPARE(window.jobs.size(), 2);
         QCOMPARE(window.jobs[0].toObject()["files"].toArray().size(), 2);
         QCOMPARE(window.jobs[1].toObject()["files"].toArray().size(), 3);
-        window.source.loadedPath = "/";
-        window.source.path->setText("/");
-        window.displayDirectory(window.source, {{"folder", 0, 1, SSH_FILEXFER_TYPE_DIRECTORY}});
-        window.source.tree->topLevelItem(0)->setSelected(true);
-        QCOMPARE(window.queuedSourceItems().size(), 2);
-        window.source.path->setText("/unopened");
-        QVERIFY(window.queuedSourceItems().isEmpty());
-        window.source.path->setText("/");
-        window.dequeueSourceSelection();
+        window.left.loadedPath = "/";
+        window.left.path->setText("/");
+        window.displayDirectory(window.left, {{"folder", 0, 1, SSH_FILEXFER_TYPE_DIRECTORY}});
+        window.left.tree->topLevelItem(0)->setSelected(true);
+        QCOMPARE(window.queuedSourceItems(window.left).size(), 2);
+        window.left.path->setText("/unopened");
+        QVERIFY(window.queuedSourceItems(window.left).isEmpty());
+        window.left.path->setText("/");
+        window.dequeueSourceSelection(window.left);
         QCOMPARE(window.jobs.size(), 1);
         QCOMPARE(window.jobs[0].toObject()["source_profile"].toObject()["id"].toString(), other.id);
         window.jobs = {};
         window.renderQueue();
         QJsonObject emptyFolder{{"files", QJsonArray{}}, {"directories", QJsonArray{"folder"}}};
         window.queueManifest(emptyFolder, from, to, "/downloads", "empty folder", "/");
-        QCOMPARE(window.queuedSourceItems().size(), 1);
-        window.dequeueSourceSelection();
+        QCOMPARE(window.queuedSourceItems(window.left).size(), 1);
+        window.dequeueSourceSelection(window.left);
         QVERIFY(window.jobs.isEmpty());
     }
 
@@ -568,20 +876,21 @@ class ConnectionProfileTests : public QObject {
         auto second = first;
         second["id"] = "other-batch";
         window.jobs.append(second);
-        window.destination.busy = true;
+        window.right.loadedPath = "/downloads";
+        window.right.busy = true;
         window.applyStatuses({{first["id"].toString(), QJsonObject{{"state", "Completed"}}}});
-        QVERIFY(window.destinationRefreshPending);
-        QVERIFY(!window.destinationRefreshReady());
-        window.destination.busy = false;
-        QVERIFY(!window.destinationRefreshReady());
-        window.destination.busy = true;
+        QVERIFY(window.right.refreshPending);
+        QVERIFY(!window.destinationRefreshReady(window.right));
+        window.right.busy = false;
+        QVERIFY(!window.destinationRefreshReady(window.right));
+        window.right.busy = true;
         window.applyStatuses({{"other-batch", QJsonObject{{"state", "Completed"}}}});
-        QVERIFY(!window.destinationRefreshReady());
-        window.destination.busy = false;
-        QVERIFY(window.destinationRefreshReady());
-        window.destination.profile->setCurrentIndex(0);
-        QVERIFY(!window.destinationRefreshPending);
-        QVERIFY(!window.destinationRefreshReady());
+        QVERIFY(!window.destinationRefreshReady(window.right));
+        window.right.busy = false;
+        QVERIFY(window.destinationRefreshReady(window.right));
+        window.right.profile->setCurrentIndex(-1);
+        QVERIFY(!window.right.refreshPending);
+        QVERIFY(!window.destinationRefreshReady(window.right));
     }
 
     void destinationAutoRefreshLoadsLocalSftp() {
@@ -597,30 +906,77 @@ class ConnectionProfileTests : public QObject {
         to.secret = "test-secret";
         to.port = qEnvironmentVariableIntValue("LINFXP_TEST_PORT");
         window.profiles = {to};
-        window.refreshProfiles(&window.destination, to.id);
-        window.destination.loadedProfile = to.id;
-        window.destination.loadedPath = "/";
-        window.destination.path->setText("/");
-        new QTreeWidgetItem(window.destination.tree, {"Stale listing"});
+        window.refreshProfiles(&window.right, to.id);
+        window.right.loadedProfile = to.id;
+        window.right.loadedPath = "/";
+        window.right.path->setText("/");
+        new QTreeWidgetItem(window.right.tree, {"Stale listing"});
         window.queueManifest(manifest(), {}, to, "/", "folder");
         auto job = window.jobs[0].toObject();
         job["state"] = "Running";
         window.jobs[0] = job;
         window.applyStatuses({{job["id"].toString(), QJsonObject{{"state", "Completed"}}}});
-        QVERIFY(window.destination.busy);
-        QTRY_VERIFY_WITH_TIMEOUT(!window.destination.busy, 10000);
-        QVERIFY2(
-            window.destination.tree->findItems("autorefresh-proof.bin", Qt::MatchExactly).size() ==
-                1,
-            qPrintable(window.destination.info->text()));
-        QVERIFY(window.destination.tree->findItems("Stale listing", Qt::MatchExactly).isEmpty());
-        QVERIFY(!window.destinationRefreshPending);
+        QVERIFY(window.right.busy);
+        QTRY_VERIFY_WITH_TIMEOUT(!window.right.busy, 10000);
+        QVERIFY2(window.right.tree->findItems("autorefresh-proof.bin", Qt::MatchExactly).size() ==
+                     1,
+                 qPrintable(window.right.info->text()));
+        QVERIFY(window.right.tree->findItems("Stale listing", Qt::MatchExactly).isEmpty());
+        QVERIFY(!window.right.refreshPending);
         QCOMPARE(window.tasks, 0);
+    }
+
+    void reopenedSftpSessionCanDownloadFromRight() {
+        if (!qEnvironmentVariableIsSet("LINFXP_TEST_PORT"))
+            QSKIP("This integration check is invoked by the localhost SSH test suite");
+        Window window;
+        window.timer.stop();
+        Profile server;
+        server.id = "localhost";
+        server.name = "Local test";
+        server.host = "127.0.0.1";
+        server.user = "test";
+        server.secret = "test-secret";
+        server.port = qEnvironmentVariableIntValue("LINFXP_TEST_PORT");
+        window.profiles = {server};
+        window.refreshProfiles();
+        const auto path = directory->path() + "/downloads";
+        QVERIFY(QDir().mkpath(path));
+        window.restoreSession({{"left_profile", "__local__"},
+                               {"left_path", path},
+                               {"right_profile", server.id},
+                               {"right_path", "/"}});
+        QTRY_COMPARE(window.tasks, 0);
+        QVERIFY(window.left.ready());
+        QVERIFY2(window.right.ready(), qPrintable(window.right.info->text()));
+        QVERIFY(window.right.tree->findItems(".hidden-test", Qt::MatchExactly).isEmpty());
+        QMenu menu;
+        window.directoryActions(menu, window.right);
+        auto hidden = menu.findChild<QAction *>("contextShowHidden");
+        QVERIFY(hidden);
+        hidden->trigger();
+        QCOMPARE(window.right.tree->findItems(".hidden-test", Qt::MatchExactly).size(), 1);
+        QCOMPARE(window.tasks, 0);
+        const auto files = window.right.tree->findItems("autorefresh-proof.bin", Qt::MatchExactly);
+        QCOMPARE(files.size(), 1);
+        files.first()->setSelected(true);
+        window.queueAddButton->click();
+        QTRY_COMPARE(window.tasks, 0);
+        QCOMPARE(window.jobs.size(), 1);
+        QCOMPARE(window.queue->topLevelItem(0)->text(5), "Download");
+        window.startQueue();
+        QTRY_COMPARE(window.tasks, 0);
+        QCOMPARE(window.jobs.first().toObject()["state"].toString(), "Completed");
+        QCOMPARE(window.left.tree->topLevelItemCount(), 1);
+        QFile copy(path + "/autorefresh-proof.bin");
+        QVERIFY(copy.open(QIODevice::ReadOnly));
+        QCOMPARE(copy.readAll(), QByteArray("refresh listing"));
     }
 
     void localPaneBrowsingAndQueueUseDesktopEngine() {
         QString source = directory->path() + "/source", target = directory->path() + "/target";
         QVERIFY(QDir().mkpath(source + "/folder/empty"));
+        QVERIFY(QDir().mkpath(source + "/folder/.hidden"));
         QVERIFY(QDir().mkpath(target));
         QFile file(source + "/folder/test.txt");
         QVERIFY(file.open(QIODevice::WriteOnly));
@@ -628,18 +984,17 @@ class ConnectionProfileTests : public QObject {
         file.close();
         Window window;
         window.timer.stop();
-        window.source.profile->setCurrentIndex(window.source.profile->findData("__local__"));
-        window.destination.profile->setCurrentIndex(
-            window.destination.profile->findData("__local__"));
-        window.browse(window.source, source);
-        window.browse(window.destination, target);
+        window.left.profile->setCurrentIndex(window.left.profile->findData("__local__"));
+        window.right.profile->setCurrentIndex(window.right.profile->findData("__local__"));
+        window.browse(window.left, source);
+        window.browse(window.right, target);
         QTRY_COMPARE_WITH_TIMEOUT(window.tasks, 0, 5000);
-        QCOMPARE(window.source.loadedPath, source);
-        QCOMPARE(window.destination.loadedPath, target);
-        QCOMPARE(window.source.tree->topLevelItemCount(), 1);
-        window.source.tree->topLevelItem(0)->setSelected(true);
+        QCOMPARE(window.left.loadedPath, source);
+        QCOMPARE(window.right.loadedPath, target);
+        QCOMPARE(window.left.tree->topLevelItemCount(), 1);
+        window.left.tree->topLevelItem(0)->setSelected(true);
         QMenu sourceMenu;
-        window.directoryActions(sourceMenu, window.source);
+        window.directoryActions(sourceMenu, window.left);
         auto enqueue = sourceMenu.findChild<QAction *>("contextQueue");
         QVERIFY(enqueue->isEnabled());
         enqueue->trigger();
@@ -650,20 +1005,21 @@ class ConnectionProfileTests : public QObject {
         QTRY_COMPARE_WITH_TIMEOUT(window.tasks, 0, 5000);
         QCOMPARE(window.jobs[0].toObject()["state"].toString(), "Completed");
         QVERIFY(QDir(target + "/folder/empty").exists());
+        QVERIFY(QDir(target + "/folder/.hidden").exists());
         QFile copy(target + "/folder/test.txt");
         QVERIFY(copy.open(QIODevice::ReadOnly));
         QCOMPARE(copy.readAll(), QByteArray("local transfer data"));
-        window.dequeueSourceSelection();
+        window.dequeueSourceSelection(window.left);
         QVERIFY(window.jobs.isEmpty());
         QVERIFY(QFile::exists(target + "/folder/test.txt"));
-        QVERIFY(window.destination.tree->findItems("folder", Qt::MatchExactly).size() == 1);
+        QVERIFY(window.right.tree->findItems("folder", Qt::MatchExactly).size() == 1);
         {
             Window reopened;
             reopened.timer.stop();
-            QCOMPARE(reopened.source.profile->currentData().toString(), "__local__");
-            QCOMPARE(reopened.destination.profile->currentData().toString(), "__local__");
-            QCOMPARE(reopened.source.path->text(), source);
-            QCOMPARE(reopened.destination.path->text(), target);
+            QCOMPARE(reopened.left.profile->currentData().toString(), "__local__");
+            QCOMPARE(reopened.right.profile->currentData().toString(), "__local__");
+            QCOMPARE(reopened.left.path->text(), source);
+            QCOMPARE(reopened.right.path->text(), target);
         }
     }
 };

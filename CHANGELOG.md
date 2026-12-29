@@ -2,16 +2,24 @@
 
 ## Unreleased
 
+- Replace the theme switch with a Settings dialog. Choose a theme and
+  optionally shorten long filenames in the middle in both panes and the queue.
+- Remove redundant pane headings, show a placeholder in empty connection
+  selectors, and open local folders automatically.
+- Add a per-pane **Show hidden files** option to the file list context menu.
 - Add an AUR linfxp-git recipe with commit-based versioning and package metadata.
 - Add install.sh to build, test, and install an Arch package with one command;
   only the final installation uses sudo.
-- Keep Size and Modified right-aligned at the directory pane's right edge, with
-  manually resizable metadata columns and Name filling the remaining width.
+- Reserve space for sort arrows and let filenames use spare space in both
+  file panes and the queue. All columns support manual resizing and reset.
+- Queue transfers in either direction from the left and right file panes
+  and refresh the receiving folder after transfers finish.
+- Save and reopen named sessions containing both connections and folders.
 - Remove introductory GUI prompts, rename Open to Connect, and add directory
   and transfer context menus with queue/dequeue, navigation, clipboard, and
   transfer-management shortcuts.
-- Consolidate connection creation and editing in a single Connections dialog,
-  with explicit assignment to source or destination and independent pane choices.
+- Open the Connections dialog from either pane's dropdown to create, edit,
+  or assign a saved connection.
 - Compare the two displayed directory listings by exact filename, highlighting
   names missing from the opposite pane without recursion or content checks.
 

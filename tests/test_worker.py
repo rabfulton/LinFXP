@@ -636,10 +636,12 @@ class Transfers(unittest.TestCase):
         if not binary.exists():
             self.skipTest('Build Qt test executable to enable refresh integration')
         self.file('autorefresh-proof.bin', b'refresh listing')
+        self.file('.hidden-test', b'hidden file')
         home = self.case / 'refresh-home'
         (home / '.ssh').mkdir(parents=True)
         (home / '.ssh/known_hosts').write_text(self.source['known_host'])
-        result = subprocess.run([str(binary), 'destinationAutoRefreshLoadsLocalSftp'],
+        result = subprocess.run([str(binary), 'destinationAutoRefreshLoadsLocalSftp',
+                                 'reopenedSftpSessionCanDownloadFromRight'],
                                 text=True, capture_output=True,
                                 env=dict(os.environ, HOME=str(home), LINFXP_TEST_PORT=str(self.port),
                                          QT_QPA_PLATFORM='offscreen', QT_QPA_PLATFORMTHEME='none', QT_STYLE_OVERRIDE='Fusion'), timeout=15)

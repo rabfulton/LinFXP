@@ -31,9 +31,7 @@ enum class Icon {
     Cancel,
     Clear,
     Connect,
-    Sun,
-    Moon,
-    AutoTheme,
+    Settings,
 };
 
 struct Colors {

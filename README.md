@@ -5,7 +5,7 @@ desktop first. LinFXP is a native Qt application that lets you browse both
 servers, queue files and folders, and monitor direct server-to-server transfers
 from one window. Local uploads, downloads, and copies are supported too.
 
-![LinFXP with source and destination panes and a transfer queue](screenshots/Screenshot.png)
+![LinFXP with two file panes and a transfer queue](screenshots/Screenshot.png)
 
 Saved connections, keyring-backed credentials, resumable transfers, and
 per-file queue controls make repeated transfers straightforward. Compare the
@@ -17,6 +17,29 @@ on the destination, which must be able to reach the source's SFTP service.
 These transfers continue after closing LinFXP. Transfers involving your local
 computer require only SFTP on the remote server; keep the desktop app open.
 Existing destination files are never overwritten.
+
+## Using the file panes
+
+- Choose **Manage connections…** in either dropdown to add or edit a server.
+  Selecting **This computer** opens your home folder immediately. When you
+  restart LinFXP, local panes reopen their last folder.
+- Right-click a file list and toggle **Show hidden files** to see names that
+  start with a dot. Each pane remembers its setting. Copying a folder still
+  includes hidden files inside it.
+- Open a folder on each side. Right-click files or folders in either pane and
+  choose **Queue selected** to copy them to the opposite pane. You can queue
+  both directions before clicking **Start queue**.
+- To reuse a pair, click **Sessions…**, enter a name, and click **Save current**.
+  **Open session** reconnects both panes and opens their saved folders. It
+  leaves the transfer queue unchanged. Sessions reference existing connections
+  and store no additional credentials.
+- Drag a column divider to resize it or double-click to fit its contents.
+  Right-click a header and choose **Reset automatic widths** to give spare
+  space back to filenames. Hover over a shortened filename to read it in full.
+- Click the **Settings** gear to choose **System**, **Light**, or **Dark**.
+  Enable **Shorten long filenames in the middle** to see both ends of a long
+  name in the file panes and transfer queue, such as `Backup_…_2026.zip`.
+  This display option is off by default.
 
 ## Install
 

@@ -68,6 +68,7 @@ class QueueStatusDelegate : public QStyledItemDelegate {
 
     QSize sizeHint(const QStyleOptionViewItem &option, const QModelIndex &index) const override {
         QSize s = QStyledItemDelegate::sizeHint(option, index);
+        s.setWidth(s.width() + 24);
         s.setHeight(qMax(s.height(), 32));
         return s;
     }
@@ -132,6 +133,7 @@ class QueueProgressDelegate : public QStyledItemDelegate {
 
     QSize sizeHint(const QStyleOptionViewItem &option, const QModelIndex &index) const override {
         QSize s = QStyledItemDelegate::sizeHint(option, index);
+        s.setWidth(qMax(s.width() + 12, 155));
         s.setHeight(qMax(s.height(), 32));
         return s;
     }
@@ -145,7 +147,8 @@ class QueueProgressDelegate : public QStyledItemDelegate {
 
         auto c = Theme::colors(QApplication::palette(), modeProvider());
         const int progress = qBound(0, index.data(Qt::UserRole).toInt(), 1000);
-        const QString text = index.data(Qt::DisplayRole).toString();
+        const QString text = opt.fontMetrics.elidedText(
+            index.data(Qt::DisplayRole).toString(), Qt::ElideRight, qMax(0, opt.rect.width() - 18));
         const QString state = index.siblingAtColumn(2).data(Qt::DisplayRole).toString();
 
         painter->save();
@@ -210,9 +213,18 @@ class QueueProgressDelegate : public QStyledItemDelegate {
     }
 };
 
-class RowHeightDelegate : public QStyledItemDelegate {
+class FilenameDelegate : public QStyledItemDelegate {
+    std::function<bool()> middleEllipsis;
+
   public:
-    using QStyledItemDelegate::QStyledItemDelegate;
+    FilenameDelegate(std::function<bool()> enabled, QObject *parent)
+        : QStyledItemDelegate(parent), middleEllipsis(std::move(enabled)) {}
+
+    void initStyleOption(QStyleOptionViewItem *option, const QModelIndex &index) const override {
+        QStyledItemDelegate::initStyleOption(option, index);
+        option->textElideMode = middleEllipsis() ? Qt::ElideMiddle : Qt::ElideRight;
+    }
+
     QSize sizeHint(const QStyleOptionViewItem &option, const QModelIndex &index) const override {
         QSize s = QStyledItemDelegate::sizeHint(option, index);
         s.setHeight(qMax(s.height(), 28));
@@ -282,8 +294,10 @@ Window::Window() {
         for (auto value : obj["profiles"].toArray())
             profiles.append(Profile::fromJson(value.toObject()));
         jobs = obj["jobs"].toArray();
+        sessions = obj["sessions"].toObject();
         paneSelections = obj["panes"].toObject();
         themeMode = Theme::modeFromString(obj["theme"].toString());
+        middleEllipsis = obj["middle_ellipsis"].toBool();
     }
     auto central = new QWidget;
     central->setObjectName("centralSurface");
@@ -313,24 +327,20 @@ Window::Window() {
     compareButton->setObjectName("compareDirectories");
     compareButton->setToolTip("Highlight names missing from the other displayed listing; "
                               "case-sensitive, without recursion or size/content checks");
-    connectionsButton = button("Connections…", heading, [this] { manageConnections(); });
-    connectionsButton->setObjectName("manageConnections");
-    themeButton = toolButton("Switch theme", heading, [this] {
-        Theme::Mode next = themeMode == Theme::Mode::System
-                               ? Theme::Mode::Dark
-                               : (themeMode == Theme::Mode::Dark ? Theme::Mode::Light
-                                                                 : Theme::Mode::System);
-        setThemeMode(next, true);
-    });
-    themeButton->setObjectName("toggleTheme");
+    sessionsButton = button("Sessions…", heading, [this] { manageSessions(); });
+    sessionsButton->setObjectName("manageSessions");
+    settingsButton = toolButton("Settings", heading, [this] { showSettings(); });
+    settingsButton->setObjectName("settingsButton");
+    settingsButton->setAccessibleName("Settings");
+    settingsButton->setIconSize(QSize(18, 18));
     layout->addLayout(heading);
 
     auto vertical = new QSplitter(Qt::Vertical);
     vertical->setChildrenCollapsible(false);
     auto horizontal = new QSplitter(Qt::Horizontal);
     horizontal->setChildrenCollapsible(false);
-    horizontal->addWidget(makePane(source, "SOURCE"));
-    horizontal->addWidget(makePane(destination, "DESTINATION"));
+    horizontal->addWidget(makePane(left));
+    horizontal->addWidget(makePane(right));
     horizontal->setSizes({580, 580});
     vertical->addWidget(horizontal);
 
@@ -353,7 +363,28 @@ Window::Window() {
 
     auto actions = new QHBoxLayout;
     actions->setSpacing(8);
-    queueAddButton = button("Queue selected →", actions, [this] { addToQueue(); });
+    queueAddButton = button("Queue selected →", actions, [this] { addToQueue(*activePane); });
+    queueAddButton->setObjectName("queueSelected");
+    auto updateQueueButton = [this] {
+        queueAddButton->setText(activePane == &left ? "Queue selected →" : "← Queue selected");
+        queueAddButton->setEnabled(activePane->tree->selectionModel()->hasSelection());
+    };
+    connect(qApp, &QApplication::focusChanged, this,
+            [this, updateQueueButton](QWidget *, QWidget *now) {
+                for (Pane *pane : {&left, &right})
+                    if (now == pane->tree) {
+                        activePane = pane;
+                        updateQueueButton();
+                    }
+            });
+    for (Pane *pane : {&left, &right})
+        connect(pane->tree, &QTreeWidget::itemSelectionChanged, this,
+                [this, pane, updateQueueButton] {
+                    if (pane->tree->selectionModel()->hasSelection())
+                        activePane = pane;
+                    updateQueueButton();
+                });
+    updateQueueButton();
     startQueueButton = button("Start queue", actions, [this] { startQueue(); });
     startQueueButton->setProperty("variant", "primary");
     actions->addStretch();
@@ -368,21 +399,11 @@ Window::Window() {
     clearButton->setProperty("variant", "subtle");
     qlayout->addLayout(actions);
 
-    queue = new QTreeWidget;
-    queue->setHeaderLabels({"Transfer", "Destination", "Status", "Progress", "Size", "Method"});
-    queue->setRootIsDecorated(false);
-    queue->setIndentation(0);
-    queue->setUniformRowHeights(true);
-    queue->setAlternatingRowColors(true);
-    queue->setSelectionMode(QAbstractItemView::ExtendedSelection);
-    queue->header()->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
-    queue->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+    queue = new FileList({"Transfer", "From → To", "Status", "Progress", "Size", "Method"});
+    for (auto tree : {left.tree, right.tree, queue})
+        tree->setItemDelegateForColumn(
+            0, new FilenameDelegate([this] { return middleEllipsis; }, tree));
     queue->headerItem()->setTextAlignment(4, Qt::AlignRight | Qt::AlignVCenter);
-    queue->setColumnWidth(1, 160);
-    queue->setColumnWidth(2, 160);
-    queue->setColumnWidth(3, 215);
-    queue->setColumnWidth(4, 95);
-    queue->setColumnWidth(5, 130);
     auto currentThemeMode = [this] { return themeMode; };
     queue->setItemDelegateForColumn(2, new QueueStatusDelegate(currentThemeMode, queue));
     queue->setItemDelegateForColumn(3, new QueueProgressDelegate(currentThemeMode, queue));
@@ -411,17 +432,17 @@ Window::Window() {
     }
 #endif
     refreshProfiles();
-    for (Pane *p : {&source, &destination}) {
-        QString id = paneSelections[p == &source ? "source" : "destination"].toString();
-        int index = p->profile->findData(id);
-        if (index >= 0)
-            p->profile->setCurrentIndex(index);
-        if (p->browseLocalButton)
-            p->browseLocalButton->setEnabled(p->profile->currentData().toString() == "__local__");
-        if (p->profile->currentData().toString() == "__local__") {
-            auto path =
-                paneSelections[p == &source ? "source_local_path" : "destination_local_path"]
-                    .toString();
+    for (Pane *p : {&left, &right}) {
+        const QString side = p == &left ? "source" : "destination";
+        p->showHidden = paneSelections[side + "_show_hidden"].toBool();
+        const QString id = paneSelections[side].toString();
+        if (!id.isEmpty() && id != "__manage__") {
+            QSignalBlocker blocker(p->profile);
+            p->profile->setCurrentIndex(p->profile->findData(id));
+        }
+        profileChanged(*p);
+        if (id == "__local__") {
+            const auto path = paneSelections[side + "_local_path"].toString();
             if (!path.isEmpty())
                 p->path->setText(path);
         }
@@ -430,21 +451,20 @@ Window::Window() {
     connect(&timer, &QTimer::timeout, this, [this] { poll(); });
     timer.start(4000);
 }
-QWidget *Window::makePane(Pane &p, const QString &title) {
+QWidget *Window::makePane(Pane &p) {
     auto box = new QFrame;
     box->setObjectName("paneCard");
     auto layout = new QVBoxLayout(box);
     layout->setContentsMargins(12, 10, 12, 10);
     layout->setSpacing(8);
 
-    auto label = new QLabel(title);
-    label->setObjectName("sectionTitle");
-    layout->addWidget(label);
+    box->setAccessibleName(&p == &left ? "Left file pane" : "Right file pane");
 
     auto row = new QHBoxLayout;
     row->setSpacing(8);
     p.profile = new Theme::ComboBox;
-    QString role = &p == &source ? "source" : "destination";
+    p.profile->setPlaceholderText("Select a connection…");
+    QString role = &p == &left ? "left" : "right";
     p.profile->setObjectName(role + "Profiles");
     row->addWidget(p.profile, 1);
     p.connectButton = button("Connect", row, [this, &p] { browse(p); });
@@ -474,15 +494,8 @@ QWidget *Window::makePane(Pane &p, const QString &title) {
     p.refreshButton = toolButton("Refresh directory", pathrow, [this, &p] { browse(p); });
     layout->addLayout(pathrow);
 
-    p.tree = new QTreeWidget;
-    p.tree->setHeaderLabels({"Name", "Size", "Modified"});
-    p.tree->setRootIsDecorated(false);
-    p.tree->setIndentation(0);
-    p.tree->setUniformRowHeights(true);
+    p.tree = new FileList({"Name", "Size", "Modified"}, true);
     p.tree->setIconSize(QSize(16, 16));
-    p.tree->setAlternatingRowColors(true);
-    p.tree->setSelectionMode(QAbstractItemView::ExtendedSelection);
-    p.tree->setItemDelegate(new RowHeightDelegate(p.tree));
     p.tree->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(p.tree, &QWidget::customContextMenuRequested, this, [this, &p](const QPoint &point) {
         selectContextItem(p.tree, point);
@@ -492,14 +505,8 @@ QWidget *Window::makePane(Pane &p, const QString &title) {
     });
     p.tree->setSortingEnabled(true);
     p.tree->sortItems(0, Qt::AscendingOrder);
-    p.tree->header()->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
-    p.tree->header()->setStretchLastSection(false);
-    p.tree->header()->setSectionResizeMode(QHeaderView::Interactive);
-    p.tree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
     for (int column : {1, 2})
         p.tree->headerItem()->setTextAlignment(column, Qt::AlignRight | Qt::AlignVCenter);
-    p.tree->setColumnWidth(1, 96);
-    p.tree->setColumnWidth(2, 165);
     layout->addWidget(p.tree);
 
     p.info = new QLabel("Disconnected");
@@ -515,15 +522,84 @@ QWidget *Window::makePane(Pane &p, const QString &title) {
             browse(p, remoteJoin(p.loadedPath, p.entries[index].name));
     });
     connect(p.profile, &QComboBox::currentIndexChanged, this, [this, &p] {
+        if (p.profile->currentData() == "__manage__") {
+            {
+                QSignalBlocker blocker(p.profile);
+                p.profile->setCurrentIndex(p.profileIndex);
+            }
+            manageConnections(p);
+            return;
+        }
         profileChanged(p);
         save();
     });
     return box;
 }
 
+void Window::showSettings() {
+    QDialog dialog(this);
+    dialog.setObjectName("settingsDialog");
+    dialog.setWindowTitle("Settings");
+    dialog.setMinimumWidth(400);
+    auto layout = new QVBoxLayout(&dialog);
+    layout->setContentsMargins(18, 18, 18, 16);
+    layout->setSpacing(16);
+
+    auto form = new QFormLayout;
+    auto theme = new Theme::ComboBox;
+    theme->setObjectName("themeSelector");
+    theme->setChevronColor(Theme::colors(QApplication::palette(), themeMode).textMuted);
+    theme->addItem("System", "system");
+    theme->addItem("Light", "light");
+    theme->addItem("Dark", "dark");
+    theme->setCurrentIndex(theme->findData(Theme::modeToString(themeMode)));
+    form->addRow("&Theme", theme);
+    layout->addLayout(form);
+
+    auto filenames = new QCheckBox("Shorten long filenames in the middle");
+    filenames->setObjectName("middleEllipsis");
+    filenames->setChecked(middleEllipsis);
+    auto preview = new QLabel;
+    preview->setObjectName("filenamePreview");
+    auto updatePreview = [preview](bool middle) {
+        const auto metrics = preview->fontMetrics();
+        const QString example = "Backup_Photos_Family_Holiday_2026.zip";
+        preview->setText(metrics.elidedText(example, middle ? Qt::ElideMiddle : Qt::ElideRight,
+                                            metrics.horizontalAdvance("Backup_Photos_2026.zip")));
+    };
+    connect(filenames, &QCheckBox::toggled, preview, updatePreview);
+    updatePreview(middleEllipsis);
+    auto exampleRow = new QHBoxLayout;
+    auto label = new QLabel("Preview");
+    label->setObjectName("mutedInfo");
+    exampleRow->addWidget(label);
+    exampleRow->addWidget(preview, 1);
+    auto fileOptions = new QVBoxLayout;
+    fileOptions->setSpacing(6);
+    fileOptions->addWidget(filenames);
+    fileOptions->addLayout(exampleRow);
+    layout->addLayout(fileOptions);
+
+    auto controls = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
+    controls->button(QDialogButtonBox::Save)->setProperty("variant", "primary");
+    connect(controls, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(controls, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(controls);
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+    if (middleEllipsis != filenames->isChecked()) {
+        middleEllipsis = filenames->isChecked();
+        for (auto tree : {left.tree, right.tree, queue})
+            tree->viewport()->update();
+    }
+    setThemeMode(Theme::modeFromString(theme->currentData().toString()), true);
+}
+
 void Window::setThemeMode(Theme::Mode mode, bool persist) {
-    themeMode = mode;
-    applyTheme();
+    if (themeMode != mode) {
+        themeMode = mode;
+        applyTheme();
+    }
     if (persist)
         save();
 }
@@ -538,20 +614,10 @@ void Window::applyTheme() {
         logoLabel->setPixmap(Theme::icon(Theme::Icon::App, c.accent, 30).pixmap(30, 30));
     if (compareButton)
         compareButton->setIcon(Theme::icon(Theme::Icon::Compare, c.text, 15));
-    if (connectionsButton)
-        connectionsButton->setIcon(Theme::icon(Theme::Icon::Connections, c.text, 15));
-    if (themeButton) {
-        if (themeMode == Theme::Mode::Dark) {
-            themeButton->setIcon(Theme::icon(Theme::Icon::Moon, c.text, 15));
-            themeButton->setToolTip("Theme: Dark (click to switch to Light)");
-        } else if (themeMode == Theme::Mode::Light) {
-            themeButton->setIcon(Theme::icon(Theme::Icon::Sun, c.text, 15));
-            themeButton->setToolTip("Theme: Light (click to switch to System)");
-        } else {
-            themeButton->setIcon(Theme::icon(Theme::Icon::AutoTheme, c.text, 15));
-            themeButton->setToolTip("Theme: System (click to switch to Dark)");
-        }
-    }
+    if (sessionsButton)
+        sessionsButton->setIcon(Theme::icon(Theme::Icon::Connections, c.text, 15));
+    if (settingsButton)
+        settingsButton->setIcon(Theme::icon(Theme::Icon::Settings, c.text, 18));
     if (queueAddButton)
         queueAddButton->setIcon(Theme::icon(Theme::Icon::QueueAdd, c.text, 15));
     if (startQueueButton)
@@ -564,7 +630,7 @@ void Window::applyTheme() {
         cancelButton->setIcon(Theme::icon(Theme::Icon::Cancel, c.danger, 15));
     if (clearButton)
         clearButton->setIcon(Theme::icon(Theme::Icon::Clear, c.textMuted, 15));
-    for (Pane *p : {&source, &destination}) {
+    for (Pane *p : {&left, &right}) {
         if (auto *combo = dynamic_cast<Theme::ComboBox *>(p->profile))
             combo->setChevronColor(c.textMuted);
         if (p->connectButton)
@@ -601,35 +667,49 @@ void Window::changeEvent(QEvent *event) {
 }
 void Window::profileChanged(Pane &p) {
     clearDirectoryComparison();
-    if (&p == &destination)
-        destinationRefreshPending = false;
+    p.refreshPending = false;
     ++p.generation;
     p.loadedProfile.clear();
     p.loadedPath.clear();
     p.entries.clear();
     p.tree->clear();
     p.info->setText("Disconnected");
-    if (p.browseLocalButton)
-        p.browseLocalButton->setEnabled(p.profile->currentData().toString() == "__local__");
-    try {
-        p.path->setText(selectedProfile(p).path);
-    } catch (...) {
-        p.path->clear();
+    p.profileIndex = p.profile->currentIndex();
+    // Refresh the stylesheet's placeholder colour when the selection changes.
+    p.profile->style()->unpolish(p.profile);
+    p.profile->style()->polish(p.profile);
+    const bool selected = p.profileIndex >= 0;
+    const bool local = p.profile->currentData() == "__local__";
+    p.browseLocalButton->setEnabled(local);
+    p.connectButton->setVisible(!local);
+    p.connectButton->setEnabled(selected);
+    p.refreshButton->setEnabled(selected);
+    p.upButton->setEnabled(selected);
+    p.path->setEnabled(selected);
+    p.path->setText(selected ? selectedProfile(p).path : QString{});
+    if (local) {
+        // Let startup and session restoration supply their folder before browsing.
+        QTimer::singleShot(0, this, [this, &p, generation = p.generation] {
+            if (p.generation == generation && !p.busy && p.loadedPath.isEmpty())
+                browse(p);
+        });
     }
 }
 void Window::refreshProfiles(Pane *target, const QString &selectedId, const QString &changedId) {
-    for (Pane *p : {&source, &destination}) {
+    for (Pane *p : {&left, &right}) {
         QString prior = p->profile->currentData().toString();
         {
             QSignalBlocker blocker(p->profile);
             p->profile->clear();
-            p->profile->addItem("Select a connection…", QString{});
             p->profile->addItem("This computer · local folders", QString("__local__"));
             for (const Profile &profile : profiles)
                 p->profile->addItem(profile.name + " · " + profile.user + "@" + profile.host,
                                     profile.id);
-            int idx = p->profile->findData(p == target ? selectedId : prior);
-            p->profile->setCurrentIndex(idx >= 0 ? idx : 0);
+            p->profile->insertSeparator(p->profile->count());
+            p->profile->addItem("Manage connections…", QString("__manage__"));
+            const QString id = p == target ? selectedId : prior;
+            p->profileIndex = id.isEmpty() ? -1 : p->profile->findData(id);
+            p->profile->setCurrentIndex(p->profileIndex);
         }
         if (p->profile->currentData().toString() != prior ||
             (!changedId.isEmpty() && prior == changedId))
@@ -660,7 +740,7 @@ Profile Window::credentials(Profile p) {
         p.secret = loadSecret(p.id);
     return p;
 }
-void Window::manageConnections() {
+void Window::manageConnections(Pane &origin) {
     QDialog dialog(this);
     dialog.setObjectName("connectionsDialog");
     dialog.setWindowTitle("Connections");
@@ -707,16 +787,15 @@ void Window::manageConnections() {
             pane.profile->setCurrentIndex(
                 pane.profile->findData(list->currentItem()->data(Qt::UserRole)));
     };
-    auto useSource = button("Use in source", actions, [this, assign] { assign(source); });
-    useSource->setObjectName("useConnectionSource");
-    auto useDestination =
-        button("Use in destination", actions, [this, assign] { assign(destination); });
-    useDestination->setObjectName("useConnectionDestination");
-    auto update = [list, edit, useSource, useDestination] {
+    auto useLeft = button("Use on left", actions, [this, assign] { assign(left); });
+    useLeft->setObjectName("useConnectionLeft");
+    auto useRight = button("Use on right", actions, [this, assign] { assign(right); });
+    useRight->setObjectName("useConnectionRight");
+    auto update = [list, edit, useLeft, useRight] {
         bool selected = list->currentItem() != nullptr;
         edit->setEnabled(selected);
-        useSource->setEnabled(selected);
-        useDestination->setEnabled(selected);
+        useLeft->setEnabled(selected);
+        useRight->setEnabled(selected);
     };
     connect(list, &QListWidget::itemSelectionChanged, &dialog, update);
     connect(list, &QListWidget::itemDoubleClicked, &dialog,
@@ -725,10 +804,140 @@ void Window::manageConnections() {
     auto controls = new QDialogButtonBox(QDialogButtonBox::Close);
     connect(controls, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     layout->addWidget(controls);
-    reload(source.profile->currentData().toString());
+    reload(origin.profile->currentData().toString());
     update();
     dialog.exec();
 }
+void Window::manageSessions() {
+    QDialog dialog(this);
+    dialog.setWindowTitle("Sessions");
+    dialog.setObjectName("sessionsDialog");
+    dialog.resize(620, 390);
+    auto layout = new QVBoxLayout(&dialog);
+    auto notice =
+        new QLabel("Open a saved pair of folders. Transfers already in the queue stay unchanged.");
+    notice->setWordWrap(true);
+    layout->addWidget(notice);
+    auto list = new QListWidget;
+    list->setObjectName("savedSessions");
+    layout->addWidget(list, 1);
+    auto preview = new QLabel;
+    preview->setTextFormat(Qt::PlainText);
+    preview->setWordWrap(true);
+    preview->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    layout->addWidget(preview);
+
+    auto saveRow = new QHBoxLayout;
+    auto name = new QLineEdit;
+    name->setObjectName("sessionName");
+    name->setPlaceholderText("Name for the current pair");
+    saveRow->addWidget(name);
+    auto store = button("Save current", saveRow, [this, list, name, &dialog] {
+        QString key = name->text().trimmed();
+        if (key.isEmpty() || !left.ready() || !right.ready())
+            return;
+        if (sessions.contains(key) &&
+            QMessageBox::question(
+                &dialog, "Replace session", "Replace the saved folders for this session?",
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+            return;
+        sessions[key] = QJsonObject{{"left_profile", left.loadedProfile},
+                                    {"left_path", left.loadedPath},
+                                    {"right_profile", right.loadedProfile},
+                                    {"right_path", right.loadedPath}};
+        save();
+        name->clear();
+        list->clear();
+        list->addItems(sessions.keys());
+        list->setCurrentRow(sessions.keys().indexOf(key));
+    });
+    store->setObjectName("saveSession");
+    layout->addLayout(saveRow);
+    auto actions = new QHBoxLayout;
+    auto remove = button("Delete session", actions, [this, list, &dialog] {
+        if (!list->currentItem())
+            return;
+        const QString key = list->currentItem()->text();
+        if (QMessageBox::question(
+                &dialog, "Delete session", "Delete this saved pair? Both connections will be kept.",
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes) {
+            sessions.remove(key);
+            delete list->takeItem(list->currentRow());
+            save();
+        }
+    });
+    remove->setObjectName("deleteSession");
+    actions->addStretch();
+    button("Close", actions, [&dialog] { dialog.reject(); });
+    auto open = button("Open session", actions, [&dialog] { dialog.accept(); });
+    open->setObjectName("openSession");
+    open->setProperty("variant", "primary");
+    layout->addLayout(actions);
+
+    auto update = [this, list, preview, open, remove, store, name] {
+        auto item = list->currentItem();
+        remove->setEnabled(item);
+        open->setEnabled(item && !left.busy && !right.busy);
+        bool ready = left.ready() && right.ready();
+        name->setEnabled(ready);
+        name->setPlaceholderText(ready ? "Name for the current pair"
+                                       : "Open both folders to save a session");
+        store->setEnabled(ready && !name->text().trimmed().isEmpty());
+        if (!item) {
+            preview->setText("No saved sessions yet.");
+            return;
+        }
+        auto session = sessions.value(item->text()).toObject();
+        QStringList lines;
+        for (const QString &side : {QString("left"), QString("right")}) {
+            QString id = session[side + "_profile"].toString();
+            QString path = session[side + "_path"].toString();
+            int index = left.profile->findData(id);
+            bool available = index >= 0 && !id.isEmpty() && id != "__manage__" && !path.isEmpty();
+            if (!available)
+                open->setEnabled(false);
+            lines << (side == "left" ? "Left   " : "Right   ") +
+                         (available ? left.profile->itemText(index)
+                                    : QString("Missing connection")) +
+                         "   " + path;
+        }
+        preview->setText(lines.join('\n'));
+    };
+    connect(list, &QListWidget::currentRowChanged, &dialog, update);
+    connect(name, &QLineEdit::textChanged, &dialog, update);
+    for (auto control : dialog.findChildren<QPushButton *>())
+        control->setAutoDefault(false);
+    connect(name, &QLineEdit::returnPressed, store, &QPushButton::click);
+    connect(list, &QListWidget::itemActivated, open, &QPushButton::click);
+    list->addItems(sessions.keys());
+    list->setCurrentRow(0);
+    update();
+    if (dialog.exec() == QDialog::Accepted && list->currentItem())
+        restoreSession(sessions.value(list->currentItem()->text()).toObject());
+}
+
+void Window::restoreSession(const QJsonObject &session) {
+    if (left.busy || right.busy) {
+        statusBar()->showMessage("Wait for browsing to finish before opening a session.");
+        return;
+    }
+    int leftIndex = left.profile->findData(session["left_profile"].toString());
+    int rightIndex = right.profile->findData(session["right_profile"].toString());
+    if (leftIndex < 0 || rightIndex < 0 || session["left_profile"] == "__manage__" ||
+        session["right_profile"] == "__manage__" || session["left_path"].toString().isEmpty() ||
+        session["right_path"].toString().isEmpty())
+        return;
+    for (Pane *pane : {&left, &right}) {
+        QSignalBlocker blocker(pane->profile);
+        pane->profile->setCurrentIndex(pane == &left ? leftIndex : rightIndex);
+        profileChanged(*pane);
+        pane->path->setText(session[pane == &left ? "left_path" : "right_path"].toString());
+    }
+    save();
+    browse(left);
+    browse(right);
+}
+
 void Window::editProfile(const QString &id) {
     Profile p;
     p.id = uid();
@@ -895,7 +1104,8 @@ void Window::browse(Pane &p, const QString &requested) {
         auto verify = trust();
         clearDirectoryComparison();
         p.busy = true;
-        p.info->setText("Connecting and reading directory…");
+        sessionsButton->setEnabled(false);
+        p.info->setText(profile.local ? "Reading folder…" : "Connecting and reading directory…");
         int generation = p.generation;
         task(
             "Reading " + profile.name + "…",
@@ -912,7 +1122,10 @@ void Window::browse(Pane &p, const QString &requested) {
             },
             [this, &p, profile, generation](const QJsonObject &result, const QString &error) {
                 p.busy = false;
+                sessionsButton->setEnabled(!left.busy && !right.busy);
                 if (generation != p.generation) {
+                    if (p.profile->currentData() == "__local__")
+                        browse(p);
                     refreshDestinationIfReady();
                     return;
                 }
@@ -932,9 +1145,6 @@ void Window::browse(Pane &p, const QString &requested) {
                     entries.append(entry);
                 }
                 displayDirectory(p, entries);
-                p.info->setText(
-                    QString::number(p.entries.size()) + " items · " +
-                    (profile.local ? QString("This computer") : profile.user + "@" + profile.host));
                 if (profile.local)
                     save();
                 refreshDestinationIfReady();
@@ -944,16 +1154,26 @@ void Window::browse(Pane &p, const QString &requested) {
     }
 }
 void Window::displayDirectory(Pane &p, const QVector<Entry> &entries) {
+    p.entries = entries;
+    p.tree->clearSelection();
+    renderDirectory(p);
+}
+void Window::renderDirectory(Pane &p) {
     clearDirectoryComparison();
+    QSet<int> selected;
+    for (auto item : p.tree->selectedItems())
+        selected.insert(item->data(0, Qt::UserRole).toInt());
     int column = p.tree->header()->sortIndicatorSection();
     auto order = p.tree->header()->sortIndicatorOrder();
     p.tree->setSortingEnabled(false);
     p.tree->clear();
-    p.entries = entries;
     auto c = Theme::colors(QApplication::palette(), themeMode);
-    for (int index = 0; index < entries.size(); ++index) {
-        const Entry &entry = entries[index];
+    for (int index = 0; index < p.entries.size(); ++index) {
+        const Entry &entry = p.entries[index];
+        if (!p.showHidden && entry.name.startsWith('.'))
+            continue;
         auto item = new DirectoryItem(p.tree);
+        item->setSelected(selected.contains(index));
         item->setText(0, entry.name);
         item->setText(1, entry.type == SSH_FILEXFER_TYPE_DIRECTORY ? "Folder" : bytes(entry.size));
         item->setText(2, QDateTime::fromSecsSinceEpoch(entry.mtime).toString("yyyy-MM-dd HH:mm"));
@@ -965,16 +1185,24 @@ void Window::displayDirectory(Pane &p, const QVector<Entry> &entries) {
                           entry.type == SSH_FILEXFER_TYPE_DIRECTORY ? 0 : entry.size));
         item->setData(2, Qt::UserRole, QVariant::fromValue<qulonglong>(entry.mtime));
         item->setIcon(0, Theme::entryIcon(entry.type, c));
-        if (entry.type == SSH_FILEXFER_TYPE_SYMLINK)
-            item->setToolTip(0, "Symbolic link — excluded from transfers");
+        item->setToolTip(0, entry.type == SSH_FILEXFER_TYPE_SYMLINK
+                                ? entry.name + "\nSymbolic link — excluded from transfers"
+                                : entry.name);
     }
     p.tree->setSortingEnabled(true);
     p.tree->sortItems(column, order);
+    p.tree->fitColumns();
+    if (!p.loadedProfile.isEmpty() && p.ready()) {
+        const auto profile = selectedProfile(p);
+        p.info->setText(
+            QString::number(p.tree->topLevelItemCount()) + " items · " +
+            (profile.local ? QString("This computer") : profile.user + "@" + profile.host));
+    }
 }
 void Window::clearDirectoryComparison() {
     if (!comparisonActive)
         return;
-    for (Pane *pane : {&source, &destination}) {
+    for (Pane *pane : {&left, &right}) {
         for (int row = 0; row < pane->tree->topLevelItemCount(); ++row) {
             auto item = pane->tree->topLevelItem(row);
             for (int column = 0; column < pane->tree->columnCount(); ++column) {
@@ -988,8 +1216,7 @@ void Window::clearDirectoryComparison() {
 }
 void Window::compareDirectories() {
     clearDirectoryComparison();
-    if (source.busy || destination.busy || source.loadedPath.isEmpty() ||
-        destination.loadedPath.isEmpty()) {
+    if (left.busy || right.busy || left.loadedPath.isEmpty() || right.loadedPath.isEmpty()) {
         statusBar()->showMessage(
             "Open both directories and wait for browsing to finish before comparing.");
         return;
@@ -1000,7 +1227,7 @@ void Window::compareDirectories() {
             result.insert(pane.tree->topLevelItem(row)->text(0));
         return result;
     };
-    const auto sourceNames = names(source), destinationNames = names(destination);
+    const auto leftNames = names(left), rightNames = names(right);
     auto c = Theme::colors(QApplication::palette(), themeMode);
     auto highlight = [&c](Pane &pane, const QSet<QString> &other) {
         int missing = 0;
@@ -1016,35 +1243,28 @@ void Window::compareDirectories() {
         }
         return missing;
     };
-    int sourceOnly = highlight(source, destinationNames);
-    int destinationOnly = highlight(destination, sourceNames);
+    int leftOnly = highlight(left, rightNames);
+    int rightOnly = highlight(right, leftNames);
     comparisonActive = true;
     statusBar()->showMessage(
-        QString("Name comparison: %1 source-only, %2 destination-only (highlighted). "
+        QString("Name comparison: %1 left-only, %2 right-only (highlighted). "
                 "Case-sensitive names only; folder contents, types, sizes and dates ignored.")
-            .arg(sourceOnly)
-            .arg(destinationOnly));
+            .arg(leftOnly)
+            .arg(rightOnly));
 }
 void Window::directoryActions(QMenu &menu, Pane &pane) {
     bool selected = !pane.tree->selectedItems().isEmpty();
-    bool ready = !pane.busy && !pane.loadedPath.isEmpty() &&
-                 pane.loadedProfile == pane.profile->currentData().toString() &&
-                 pane.path->text() == pane.loadedPath;
-    if (&pane == &source) {
-        auto enqueue = menu.addAction("Queue selected →", this, [this] { addToQueue(); });
-        enqueue->setObjectName("contextQueue");
-        enqueue->setEnabled(
-            selected && ready && !destination.busy && !destination.loadedPath.isEmpty() &&
-            destination.loadedProfile == destination.profile->currentData().toString() &&
-            destination.path->text() == destination.loadedPath);
-        auto dequeue =
-            menu.addAction("Dequeue selected", this, [this] { dequeueSourceSelection(); });
-        dequeue->setObjectName("contextDequeueSource");
-        dequeue->setEnabled(ready && !queuedSourceItems().isEmpty());
-        dequeue->setToolTip("Remove matching entries from all destination batches; "
-                            "transferred files are never deleted");
-        menu.addSeparator();
-    }
+    bool ready = pane.ready();
+    auto enqueue = menu.addAction("Queue selected", this, [this, &pane] { addToQueue(pane); });
+    enqueue->setObjectName("contextQueue");
+    enqueue->setEnabled(selected && ready && otherPane(pane).ready());
+    auto dequeue =
+        menu.addAction("Dequeue selected", this, [this, &pane] { dequeueSourceSelection(pane); });
+    dequeue->setObjectName("contextDequeueSource");
+    dequeue->setEnabled(ready && !queuedSourceItems(pane).isEmpty());
+    dequeue->setToolTip("Remove matching entries from all destination batches. "
+                        "Transferred files are never deleted.");
+    menu.addSeparator();
     auto item = pane.tree->currentItem();
     int index = item ? item->data(0, Qt::UserRole).toInt() : -1;
     auto open = menu.addAction("Open folder", this, [this, &pane] {
@@ -1058,9 +1278,18 @@ void Window::directoryActions(QMenu &menu, Pane &pane) {
                      pane.entries[index].type == SSH_FILEXFER_TYPE_DIRECTORY);
     menu.addAction("Refresh", this, [this, &pane] { browse(pane); })
         ->setEnabled(!pane.busy && !pane.profile->currentData().toString().isEmpty());
+    auto hidden = menu.addAction("Show hidden files");
+    hidden->setObjectName("contextShowHidden");
+    hidden->setCheckable(true);
+    hidden->setChecked(pane.showHidden);
+    connect(hidden, &QAction::triggered, this, [this, &pane](bool checked) {
+        pane.showHidden = checked;
+        renderDirectory(pane);
+        save();
+    });
     menu.addAction("Compare listings", this, [this] { compareDirectories(); })
-        ->setEnabled(!source.busy && !destination.busy && !source.loadedPath.isEmpty() &&
-                     !destination.loadedPath.isEmpty());
+        ->setEnabled(!left.busy && !right.busy && !left.loadedPath.isEmpty() &&
+                     !right.loadedPath.isEmpty());
     menu.addSeparator();
     auto copy = menu.addAction("Copy full path(s)", this, [&pane] {
         QStringList paths;
@@ -1074,11 +1303,9 @@ void Window::directoryActions(QMenu &menu, Pane &pane) {
     menu.addAction("Select all", pane.tree, &QTreeWidget::selectAll)
         ->setEnabled(pane.tree->topLevelItemCount() > 0);
 }
-QList<QTreeWidgetItem *> Window::queuedSourceItems() const {
+QList<QTreeWidgetItem *> Window::queuedSourceItems(const Pane &source) const {
     QList<QTreeWidgetItem *> result;
-    if (source.busy || source.loadedPath.isEmpty() ||
-        source.loadedProfile != source.profile->currentData().toString() ||
-        source.path->text() != source.loadedPath)
+    if (!source.ready())
         return result;
     QVector<QPair<QString, bool>> paths;
     for (auto item : source.tree->selectedItems()) {
@@ -1118,8 +1345,8 @@ QList<QTreeWidgetItem *> Window::queuedSourceItems() const {
     }
     return result;
 }
-void Window::dequeueSourceSelection() {
-    auto matching = queuedSourceItems();
+void Window::dequeueSourceSelection(Pane &source) {
+    auto matching = queuedSourceItems(source);
     if (matching.isEmpty())
         return;
     queue->clearSelection();
@@ -1216,7 +1443,8 @@ void Window::queueManifest(const QJsonObject &manifest, const Profile &from, con
     save();
     renderQueue();
 }
-void Window::addToQueue() {
+void Window::addToQueue(Pane &source) {
+    auto &destination = otherPane(source);
     try {
         if (source.busy || destination.busy)
             throw std::runtime_error("Wait for directory browsing to finish.");
@@ -1233,7 +1461,7 @@ void Window::addToQueue() {
         for (auto item : source.tree->selectedItems())
             selected.append(source.entries[item->data(0, Qt::UserRole).toInt()]);
         if (selected.isEmpty())
-            throw std::runtime_error("Select files or folders in the source pane.");
+            throw std::runtime_error("Select files or folders in the sending pane.");
         if (from.local && to.local)
             for (const auto &entry : selected)
                 if (entry.type == SSH_FILEXFER_TYPE_DIRECTORY) {
@@ -1471,7 +1699,7 @@ void Window::poll() {
             applyStatuses(results);
         });
 }
-bool Window::matchesDestination(const QJsonObject &job) const {
+bool Window::matchesDestination(const Pane &destination, const QJsonObject &job) const {
     auto endpoint = job["destination_profile"].toObject();
     QString id = destination.profile->currentData().toString();
     if (id == "__local__")
@@ -1482,22 +1710,25 @@ bool Window::matchesDestination(const QJsonObject &job) const {
                    endpoint["user"].toString() == p.user && endpoint["port"].toInt(22) == p.port;
     return false;
 }
-bool Window::destinationRefreshReady() const {
-    if (!destinationRefreshPending || destination.busy)
+bool Window::destinationRefreshReady(const Pane &destination) const {
+    if (!destination.refreshPending || destination.busy)
         return false;
     for (auto value : jobs) {
         auto job = value.toObject();
         auto state = job["state"].toString();
-        if (matchesDestination(job) && state != "Queued" && !terminal(state))
+        if (matchesDestination(destination, job) && state != "Queued" && !terminal(state))
             return false;
     }
     return true;
 }
 void Window::refreshDestinationIfReady() {
-    if (!destinationRefreshReady())
-        return;
-    destinationRefreshPending = false;
-    browse(destination);
+    for (Pane *pane : {&left, &right}) {
+        if (!destinationRefreshReady(*pane))
+            continue;
+        pane->refreshPending = false;
+        if (pane->ready())
+            browse(*pane);
+    }
 }
 void Window::applyStatuses(const QJsonObject &results) {
     for (auto it = results.begin(); it != results.end(); ++it) {
@@ -1513,9 +1744,11 @@ void Window::applyStatuses(const QJsonObject &results) {
             job["status"] = status;
             job["state"] = status["state"];
             job["error"] = status["error"].toString();
-            if (!terminal(priorState) && terminal(status["state"].toString()) &&
-                matchesDestination(job))
-                destinationRefreshPending = true;
+            if (!terminal(priorState) && terminal(status["state"].toString()))
+                for (Pane *pane : {&left, &right})
+                    if (matchesDestination(*pane, job) &&
+                        pane->loadedPath == job["destination"].toString())
+                        pane->refreshPending = true;
         }
         jobs[index] = job;
     }
@@ -1730,6 +1963,12 @@ void Window::renderQueue() {
             skipped.insert(index.toString());
         auto offsets = s["offsets"].toObject();
         QString batchState = j["state"].toString();
+        const auto from = j["source_profile"].toObject(), to = j["destination_profile"].toObject();
+        const QString paths =
+            j["source_directory"].toString() + " → " + j["destination"].toString();
+        const QString route = from["id"] == to["id"]
+                                  ? paths
+                                  : from["name"].toString() + " → " + to["name"].toString();
         for (int fileIndex = 0; fileIndex < qMax(1, int(files.size())); ++fileIndex) {
             if (removed.contains(fileIndex))
                 continue;
@@ -1751,12 +1990,12 @@ void Window::renderQueue() {
                 ++complete;
             item->setText(0, files.isEmpty() ? j["label"].toString() + " (folders)"
                                              : file["relative"].toString());
-            item->setText(1, j["destination_profile"].toObject()["name"].toString());
+            item->setText(1, route);
+            item->setToolTip(1, route == paths ? paths : route + "\n" + paths);
             item->setText(2, state);
             item->setText(4, bytes(size));
             item->setTextAlignment(4, Qt::AlignRight | Qt::AlignVCenter);
-            bool fromLocal = j["source_profile"].toObject()["local"].toBool(),
-                 toLocal = j["destination_profile"].toObject()["local"].toBool();
+            bool fromLocal = from["local"].toBool(), toLocal = to["local"].toBool();
             item->setText(5, fromLocal ? (toLocal ? "Local copy" : "Upload")
                                        : (toLocal ? "Download" : "Server → server"));
             item->setData(0, Qt::UserRole, j["id"].toString());
@@ -1768,7 +2007,7 @@ void Window::renderQueue() {
             QString detail = j["error"].toString();
             if (detail.isEmpty())
                 detail = s["current"].toString();
-            item->setToolTip(0, detail);
+            item->setToolTip(0, item->text(0));
             item->setToolTip(2, detail);
             double transferred = state == "Completed" ? size : offsets[number].toDouble();
             item->setData(3, Qt::UserRole,
@@ -1777,6 +2016,7 @@ void Window::renderQueue() {
             item->setText(3, bytes(transferred) + " / " + bytes(size));
         }
     }
+    queue->fitColumns();
     summary->setText(QString::number(count) + " queue items · " + bytes(total) + " · " +
                      QString::number(complete) + " completed");
 }
@@ -1813,13 +2053,19 @@ void Window::save() {
         return;
     }
     file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
-    QJsonObject panes{{"source", source.profile->currentData().toString()},
-                      {"destination", destination.profile->currentData().toString()}};
-    if (source.profile->currentData().toString() == "__local__")
-        panes["source_local_path"] = source.path->text();
-    if (destination.profile->currentData().toString() == "__local__")
-        panes["destination_local_path"] = destination.path->text();
-    QJsonObject state{{"profiles", connections}, {"jobs", jobs}, {"panes", panes}};
+    // Preserve the pane keys used by previous versions.
+    QJsonObject panes{{"source", left.profile->currentData().toString()},
+                      {"destination", right.profile->currentData().toString()},
+                      {"source_show_hidden", left.showHidden},
+                      {"destination_show_hidden", right.showHidden}};
+    if (left.profile->currentData().toString() == "__local__")
+        panes["source_local_path"] = left.path->text();
+    if (right.profile->currentData().toString() == "__local__")
+        panes["destination_local_path"] = right.path->text();
+    QJsonObject state{
+        {"profiles", connections}, {"jobs", jobs}, {"panes", panes}, {"sessions", sessions}};
+    if (middleEllipsis)
+        state["middle_ellipsis"] = true;
     if (themeMode != Theme::Mode::System)
         state["theme"] = Theme::modeToString(themeMode);
     file.write(QJsonDocument(state).toJson());
@@ -1844,7 +2090,7 @@ void Window::demo() {
     jobs = QJsonArray{};
     Profile vps;
     vps.id = "demo-vps";
-    vps.name = "Source server";
+    vps.name = "Media server";
     vps.host = "vps.example.net";
     vps.user = "user";
     vps.path = "/srv/files";
@@ -1857,12 +2103,13 @@ void Window::demo() {
     profiles = {vps, cabin};
     refreshProfiles();
     {
-        QSignalBlocker sourceBlocker(source.profile), destinationBlocker(destination.profile);
-        source.profile->setCurrentIndex(source.profile->findData(vps.id));
-        destination.profile->setCurrentIndex(destination.profile->findData(cabin.id));
+        QSignalBlocker sourceBlocker(left.profile), destinationBlocker(right.profile);
+        left.profile->setCurrentIndex(left.profile->findData(vps.id));
+        right.profile->setCurrentIndex(right.profile->findData(cabin.id));
     }
-    for (Pane *p : {&source, &destination}) {
-        p->path->setText(p == &source ? vps.path : cabin.path);
+    for (Pane *p : {&left, &right}) {
+        profileChanged(*p);
+        p->path->setText(p == &left ? vps.path : cabin.path);
         p->info->setText("Preview — no live connection");
         if (p->browseLocalButton)
             p->browseLocalButton->setEnabled(false);
@@ -1871,18 +2118,19 @@ void Window::demo() {
     for (const QString &name :
          {QString("Backups"), QString("Photos"), QString("Projects"), QString("archive.tar.zst")}) {
         auto item = new QTreeWidgetItem(
-            source.tree, {name, name.contains('.') ? "2.4 GiB" : "Folder", "2026-10-13 16:30"});
+            left.tree, {name, name.contains('.') ? "2.4 GiB" : "Folder", "2026-10-13 16:30"});
         for (int column : {1, 2})
             item->setTextAlignment(column, Qt::AlignRight | Qt::AlignVCenter);
-        item->setIcon(0, Theme::entryIcon(
-                             name.contains('.') ? SSH_FILEXFER_TYPE_REGULAR
-                                                : SSH_FILEXFER_TYPE_DIRECTORY,
-                             c));
+        item->setIcon(0, Theme::entryIcon(name.contains('.') ? SSH_FILEXFER_TYPE_REGULAR
+                                                             : SSH_FILEXFER_TYPE_DIRECTORY,
+                                          c));
     }
-    auto destItem = new QTreeWidgetItem(destination.tree, {"Downloads", "Folder", "2026-10-13 15:00"});
+    auto destItem = new QTreeWidgetItem(right.tree, {"Downloads", "Folder", "2026-10-13 15:00"});
     for (int column : {1, 2})
         destItem->setTextAlignment(column, Qt::AlignRight | Qt::AlignVCenter);
     destItem->setIcon(0, Theme::entryIcon(SSH_FILEXFER_TYPE_DIRECTORY, c));
+    left.tree->fitColumns();
+    right.tree->fitColumns();
     auto j = QJsonObject{
         {"id", "preview"},
         {"label", "Photos"},

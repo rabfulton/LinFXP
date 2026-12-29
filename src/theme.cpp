@@ -178,12 +178,11 @@ QPixmap renderIcon(Icon kind, const QColor &color, int size, qreal dpr) {
         p.drawLine(QPointF(11.0, 16.7), QPointF(16.5, 16.7));
         break;
     case Icon::QueueAdd:
-        p.drawLine(QPointF(4.5, 8.0), QPointF(14.5, 8.0));
-        p.drawLine(QPointF(4.5, 12.5), QPointF(11.5, 12.5));
-        p.drawLine(QPointF(4.5, 17.0), QPointF(11.5, 17.0));
-        p.drawLine(QPointF(14.5, 14.5), QPointF(20.0, 14.5));
-        p.drawLine(QPointF(17.3, 11.8), QPointF(20.0, 14.5));
-        p.drawLine(QPointF(17.3, 17.2), QPointF(20.0, 14.5));
+        p.drawLine(QPointF(4.5, 7.0), QPointF(15.0, 7.0));
+        p.drawLine(QPointF(4.5, 12.0), QPointF(10.0, 12.0));
+        p.drawLine(QPointF(4.5, 17.0), QPointF(10.0, 17.0));
+        p.drawLine(QPointF(13.0, 15.0), QPointF(21.0, 15.0));
+        p.drawLine(QPointF(17.0, 11.0), QPointF(17.0, 19.0));
         break;
     case Icon::Play: {
         QPainterPath tri;
@@ -220,34 +219,20 @@ QPixmap renderIcon(Icon kind, const QColor &color, int size, qreal dpr) {
         p.drawLine(QPointF(13.5, 7.0), QPointF(18.5, 12.0));
         p.drawLine(QPointF(13.5, 17.0), QPointF(18.5, 12.0));
         break;
-    case Icon::Sun:
-        p.drawEllipse(QRectF(8.2, 8.2, 7.6, 7.6));
-        p.drawLine(QPointF(12.0, 3.2), QPointF(12.0, 5.4));
-        p.drawLine(QPointF(12.0, 18.6), QPointF(12.0, 20.8));
-        p.drawLine(QPointF(3.2, 12.0), QPointF(5.4, 12.0));
-        p.drawLine(QPointF(18.6, 12.0), QPointF(20.8, 12.0));
-        p.drawLine(QPointF(5.8, 5.8), QPointF(7.4, 7.4));
-        p.drawLine(QPointF(16.6, 16.6), QPointF(18.2, 18.2));
-        p.drawLine(QPointF(18.2, 5.8), QPointF(16.6, 7.4));
-        p.drawLine(QPointF(7.4, 16.6), QPointF(5.8, 18.2));
-        break;
-    case Icon::Moon: {
-        QPainterPath moon;
-        moon.moveTo(19.2, 14.5);
-        moon.arcTo(QRectF(4.5, 4.5, 15.0, 15.0), -20, -250);
-        moon.arcTo(QRectF(9.0, 3.2, 12.5, 12.5), 110, 155);
-        moon.closeSubpath();
-        p.drawPath(moon);
-        break;
-    }
-    case Icon::AutoTheme: {
-        p.drawEllipse(QRectF(4.2, 4.2, 15.6, 15.6));
-        QPainterPath half;
-        half.moveTo(12.0, 4.2);
-        half.arcTo(QRectF(4.2, 4.2, 15.6, 15.6), 90, 180);
-        half.closeSubpath();
-        p.setBrush(color);
-        p.drawPath(half);
+    case Icon::Settings: {
+        p.translate(12, 12);
+        QPainterPath gear;
+        gear.moveTo(-2.2, -7.4);
+        for (int tooth = 0; tooth < 8; ++tooth) {
+            QTransform rotation;
+            rotation.rotate(45 * tooth);
+            for (QPointF point : {QPointF(-1.5, -10), QPointF(1.5, -10),
+                                  QPointF(2.2, -7.4), QPointF(3.7, -6.8)})
+                gear.lineTo(rotation.map(point));
+        }
+        gear.closeSubpath();
+        p.drawPath(gear);
+        p.drawEllipse(QPointF(0, 0), 3.2, 3.2);
         break;
     }
     }
@@ -477,6 +462,9 @@ QLineEdit, QComboBox, QSpinBox {
 QComboBox {
     padding-right: 28px;
 }
+QComboBox[currentIndex="-1"] {
+    color: %5;
+}
 QLineEdit:hover, QComboBox:hover, QSpinBox:hover {
     border-color: %9;
 }
@@ -538,6 +526,9 @@ QHeaderView::section {
     padding: 6px 8px;
     font-weight: 600;
     font-size: 8.5pt;
+}
+QHeaderView#directoryHeader::section {
+    padding-right: 24px;
 }
 QHeaderView::section:last {
     border-right: none;
