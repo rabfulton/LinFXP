@@ -6,6 +6,7 @@
 #include <QPixmap>
 #include <QStyleHints>
 #include <QtGlobal>
+#include <cmath>
 #include <libssh/sftp.h>
 
 namespace Theme {
@@ -48,6 +49,14 @@ QString rgba(const QColor &c) {
         .arg(QString::number(c.alphaF(), 'f', 3));
 }
 
+double luminance(const QColor &color) {
+    auto linear = [](double value) {
+        return value <= 0.04045 ? value / 12.92 : std::pow((value + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * linear(color.redF()) + 0.7152 * linear(color.greenF()) +
+           0.0722 * linear(color.blueF());
+}
+
 QPixmap renderIcon(Icon kind, const QColor &color, int size, qreal dpr) {
     QPixmap pixmap(int(size * dpr), int(size * dpr));
     pixmap.setDevicePixelRatio(dpr);
@@ -66,13 +75,14 @@ QPixmap renderIcon(Icon kind, const QColor &color, int size, qreal dpr) {
         p.setPen(Qt::NoPen);
         p.setBrush(color);
         p.drawRoundedRect(QRectF(1.5, 1.5, 21.0, 21.0), 6.0, 6.0);
-        QPen arrowPen(Qt::white, 2.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+        const QColor arrow = luminance(color) > 0.18 ? Qt::black : Qt::white;
+        QPen arrowPen(arrow, 2.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
         p.setPen(arrowPen);
         p.setBrush(Qt::NoBrush);
         p.drawLine(QPointF(6.5, 9.0), QPointF(17.5, 9.0));
         p.drawLine(QPointF(14.0, 5.8), QPointF(17.5, 9.0));
         p.drawLine(QPointF(14.0, 12.2), QPointF(17.5, 9.0));
-        arrowPen.setColor(QColor(255, 255, 255, 190));
+        arrowPen.setColor(withAlpha(arrow, 200));
         p.setPen(arrowPen);
         p.drawLine(QPointF(17.5, 15.2), QPointF(6.5, 15.2));
         p.drawLine(QPointF(10.0, 12.0), QPointF(6.5, 15.2));
@@ -226,8 +236,8 @@ QPixmap renderIcon(Icon kind, const QColor &color, int size, qreal dpr) {
         for (int tooth = 0; tooth < 8; ++tooth) {
             QTransform rotation;
             rotation.rotate(45 * tooth);
-            for (QPointF point : {QPointF(-1.5, -10), QPointF(1.5, -10),
-                                  QPointF(2.2, -7.4), QPointF(3.7, -6.8)})
+            for (QPointF point :
+                 {QPointF(-1.5, -10), QPointF(1.5, -10), QPointF(2.2, -7.4), QPointF(3.7, -6.8)})
                 gear.lineTo(rotation.map(point));
         }
         gear.closeSubpath();
@@ -239,29 +249,189 @@ QPixmap renderIcon(Icon kind, const QColor &color, int size, qreal dpr) {
     return pixmap;
 }
 
+QColor mix(const QColor &base, const QColor &tint, int percent) {
+    auto channel = [percent](int a, int b) { return a + (b - a) * percent / 100; };
+    return QColor(channel(base.red(), tint.red()), channel(base.green(), tint.green()),
+                  channel(base.blue(), tint.blue()));
+}
+
+// In particular the desktop accent may be very close to the surface colour.
+QColor readable(QColor color, const QColor &background) {
+    const double bg = luminance(background);
+    const QColor target = bg < 0.18 ? Qt::white : Qt::black;
+    for (int i = 0; i < 20; ++i) {
+        const double fg = luminance(color);
+        if ((qMax(fg, bg) + 0.05) >= 4.5 * (qMin(fg, bg) + 0.05))
+            break;
+        color = mix(color, target, 15);
+    }
+    return color;
+}
+
+// Each badge has an opaque background so its contrast is independent of row
+// selection. Its foreground is also the fill for the corresponding progress bar.
+void setTransferColors(Colors &c, QRgb success, QRgb waiting, QRgb error) {
+    auto badge = [&c](QColor ink) {
+        const auto bg = mix(c.surface, ink, 12);
+        return TransferColors{readable(ink, bg), bg};
+    };
+    c.running = badge(c.accent);
+    c.completed = badge(QColor::fromRgb(success));
+    c.pending = badge(QColor::fromRgb(waiting));
+    c.failed = badge(QColor::fromRgb(error));
+    c.inactive = badge(c.textMuted);
+    c.primary = c.running.fg;
+    c.accentText = c.dark ? c.inputBg : QColor(Qt::white);
+    c.accentHover = mix(c.primary, c.dark ? Qt::white : Qt::black, 10);
+    c.accentPressed = mix(c.primary, c.dark ? Qt::white : Qt::black, 20);
+    c.selectionBg = mix(c.surface, c.accent, c.dark ? 32 : 20);
+    c.selectionText = readable(c.dark ? QColor(Qt::white) : c.text, c.selectionBg);
+    c.compareBg = mix(c.surface, c.pending.fg, c.dark ? 23 : 15);
+    c.compareText = readable(c.pending.fg, c.compareBg);
+    c.textMuted = readable(c.textMuted, c.card);
+}
+
+// Map DeskMD's window, editor, sidebar and surface colours to LinFXP's
+// canvas, listings, inputs and cards. Derive interaction colours from each palette.
+Colors preset(bool dark, QRgb canvas, QRgb surface, QRgb input, QRgb card, QRgb border, QRgb text,
+              QRgb accent, QRgb success, QRgb waiting, QRgb urgent) {
+    Colors c;
+    c.dark = dark;
+    c.canvas = QColor::fromRgb(canvas);
+    c.surface = QColor::fromRgb(surface);
+    c.inputBg = QColor::fromRgb(input);
+    c.card = QColor::fromRgb(card);
+    c.cardBorder = QColor::fromRgb(border);
+    c.text = QColor::fromRgb(text);
+    c.accent = QColor::fromRgb(accent);
+    c.folder = c.accent;
+    c.surfaceAlt = mix(c.surface, c.card, 45);
+    c.surfaceHover = mix(c.surface, c.accent, 15);
+    c.inputBorder = mix(c.cardBorder, c.text, 12);
+    c.textMuted = mix(c.text, c.card, dark ? 22 : 10);
+    c.headerBg = mix(c.surface, c.card, 85);
+    c.btnBg = mix(c.card, c.surface, 45);
+    c.btnHover = mix(c.btnBg, c.accent, 14);
+    c.btnPressed = mix(c.btnBg, c.accent, 24);
+    c.btnBorder = c.inputBorder;
+    c.btnDisabledBg = c.card;
+    c.btnDisabledBorder = c.cardBorder;
+    c.scrollHandle = mix(c.cardBorder, c.text, 15);
+    c.scrollHover = mix(c.cardBorder, c.text, 38);
+    c.track = mix(c.surface, c.text, 10);
+
+    c.accentSoft = withAlpha(c.accent, dark ? 36 : 26);
+    setTransferColors(c, success, waiting, urgent);
+    return c;
+}
+
+struct Scheme {
+    Mode mode;
+    const char *id;
+    const char *name;
+    Colors presetColors = {};
+};
+
+// Keep the original three modes responsive to the desktop accent.
+const Scheme schemes[] = {
+    {Mode::System, "system", "System"},
+    {Mode::Light, "light", "Light"},
+    {Mode::Dark, "dark", "Dark"},
+    {Mode::Cappuccino, "cappuccino", "Cappuccino",
+     preset(true, 0x1c1511, 0x241b16, 0x18110d, 0x31251e, 0x543f32, 0xe9d7c3, 0xe39d5c, 0xb1d297,
+            0xf3ca80, 0xe06c58)},
+    {Mode::Forest, "forest", "Deep Forest",
+     preset(true, 0x111a14, 0x16221b, 0x0e1611, 0x203026, 0x375442, 0xd4e6d8, 0x58c982, 0xa2de86,
+            0xe2d275, 0xe06c75)},
+    {Mode::TokyoNight, "tokyo-night", "Tokyo Night",
+     preset(true, 0x121422, 0x171a2d, 0x0f111d, 0x222742, 0x3f4975, 0xc2ccf5, 0x7aa2f7, 0x9ece6a,
+            0xf0b35e, 0xf7768e)},
+    {Mode::Nord, "nord", "Nord",
+     preset(true, 0x242b36, 0x2b3340, 0x212832, 0x374152, 0x4e5c73, 0xd8e0eb, 0x88c0d0, 0xa3be8c,
+            0xebcb8b, 0xe5858c)},
+    {Mode::GruvboxDark, "gruvbox-dark", "Gruvbox Dark",
+     preset(true, 0x1e1c1a, 0x282623, 0x1a1816, 0x3a3631, 0x595047, 0xe5d5ad, 0xfe8019, 0xb8bb26,
+            0xfabd2f, 0xfb4934)},
+    {Mode::Dracula, "dracula", "Dracula",
+     preset(true, 0x1d1828, 0x262034, 0x191423, 0x352d48, 0x554875, 0xede9f7, 0xbd93f9, 0x50fa7b,
+            0xffb86c, 0xff5555)},
+    {Mode::SolarizedLight, "solarized-light", "Solarized Light",
+     preset(false, 0xeee8d5, 0xfdf6e3, 0xf3ecd8, 0xe6dfc9, 0xcfc6ad, 0x3f535a, 0x1e74b5, 0x156e68,
+            0x8c6600, 0xcb2e2b)},
+    {Mode::LatteCream, "latte-cream", "Latte Cream",
+     preset(false, 0xece2d4, 0xf8f2e8, 0xefe5d8, 0xe4d7c5, 0xcfbda7, 0x453328, 0xb55d2c, 0x3d734b,
+            0x7c5a2b, 0xc23b2b)},
+};
+
 } // namespace
 
+const TransferColors &Colors::transfer(const QString &state) const {
+    if (state == "Completed")
+        return completed;
+    if (state == "Running" || state == "Dispatching" || state == "Starting")
+        return running;
+    if (state == "Queued" || state == "Remote queue" || state == "Waiting")
+        return pending;
+    if (state == "Failed" || state == "Uncertain")
+        return failed;
+    return inactive;
+}
+
 Mode modeFromString(const QString &value) {
-    if (value == "dark")
-        return Mode::Dark;
-    if (value == "light")
-        return Mode::Light;
+    for (const auto &scheme : schemes)
+        if (value == scheme.id)
+            return scheme.mode;
     return Mode::System;
 }
 
 QString modeToString(Mode mode) {
-    if (mode == Mode::Dark)
-        return "dark";
-    if (mode == Mode::Light)
-        return "light";
+    for (const auto &scheme : schemes)
+        if (mode == scheme.mode)
+            return scheme.id;
     return "system";
 }
 
+void populateSelector(QComboBox *selector, Mode current) {
+    selector->setIconSize(QSize(32, 16));
+    selector->setMaxVisibleItems(int(std::size(schemes)));
+    for (const auto &scheme : schemes) {
+        const auto c = colors(QApplication::palette(), scheme.mode);
+        QPixmap swatch(64, 32);
+        swatch.setDevicePixelRatio(2);
+        swatch.fill(Qt::transparent);
+        QPainter painter(&swatch);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(c.inputBorder);
+        painter.setBrush(c.surface);
+        painter.drawRoundedRect(QRectF(0.5, 0.5, 31, 15), 4, 4);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(c.accent);
+        painter.drawEllipse(QPointF(9, 8), 4, 4);
+        painter.setBrush(c.text);
+        painter.drawRoundedRect(QRectF(16, 7, 10, 2), 1, 1);
+        painter.end();
+        selector->addItem(QIcon(swatch), scheme.name, QString::fromLatin1(scheme.id));
+    }
+    selector->setCurrentIndex(selector->findData(modeToString(current)));
+}
+
 Colors colors(const QPalette &palette, Mode mode) {
+    for (const auto &scheme : schemes)
+        if (scheme.mode == mode && scheme.presetColors.canvas.isValid())
+            return scheme.presetColors;
     Colors c;
     c.dark = mode == Mode::Dark || (mode == Mode::System && isSystemDark(palette));
-    c.accent = pickAccent(palette, c.dark);
-    c.accentText = QColor("#ffffff");
+    c.folder = c.dark ? QColor("#60a5fa") : QColor("#2563eb");
+    c.track = c.dark ? QColor("#232936") : QColor("#e6ecf4");
+    c.btnBg = c.dark ? QColor("#242a36") : QColor("#f8fafc");
+    c.btnHover = c.dark ? QColor("#2d3544") : QColor("#eef2f8");
+    c.btnPressed = c.dark ? QColor("#1f242f") : QColor("#e2e8f0");
+    c.btnBorder = c.dark ? QColor("#353e4f") : QColor("#d0d7e3");
+    c.btnDisabledBg = c.dark ? QColor("#181c24") : QColor("#f4f6fa");
+    c.btnDisabledBorder = c.dark ? QColor("#252b37") : QColor("#e2e8f0");
+    c.headerBg = c.dark ? QColor("#181c24") : QColor("#f8fafc");
+    c.scrollHandle = c.dark ? QColor("#363e4f") : QColor("#cbd5e1");
+    c.scrollHover = c.dark ? QColor("#4b556b") : QColor("#94a3b8");
 
     if (c.dark) {
         c.canvas = QColor("#12151b");
@@ -274,20 +444,6 @@ Colors colors(const QPalette &palette, Mode mode) {
         c.inputBorder = QColor("#31394a");
         c.text = QColor("#e6ebf3");
         c.textMuted = QColor("#8e99ad");
-        c.accentHover = c.accent.lighter(112);
-        c.accentPressed = c.accent.darker(115);
-        c.accentSoft = withAlpha(c.accent, 48);
-        c.success = QColor("#34d399");
-        c.successSoft = QColor(52, 211, 153, 38);
-        c.warning = QColor("#fbbf24");
-        c.warningSoft = QColor(251, 191, 36, 38);
-        c.danger = QColor("#f87171");
-        c.dangerSoft = QColor(248, 113, 113, 38);
-        c.neutralSoft = QColor(142, 153, 173, 34);
-        c.selectionBg = withAlpha(c.accent, 82);
-        c.selectionText = QColor("#ffffff");
-        c.compareBg = QColor(145, 102, 22, 115);
-        c.compareText = QColor("#fef08a");
     } else {
         c.canvas = QColor("#f1f4f9");
         c.card = QColor("#ffffff");
@@ -299,53 +455,36 @@ Colors colors(const QPalette &palette, Mode mode) {
         c.inputBorder = QColor("#cbd5e1");
         c.text = QColor("#18202c");
         c.textMuted = QColor("#5d6a7e");
-        c.accentHover = c.accent.darker(110);
-        c.accentPressed = c.accent.darker(122);
-        c.accentSoft = withAlpha(c.accent, 28);
-        c.success = QColor("#059669");
-        c.successSoft = QColor(5, 150, 105, 28);
-        c.warning = QColor("#b45309");
-        c.warningSoft = QColor(217, 119, 6, 28);
-        c.danger = QColor("#dc2626");
-        c.dangerSoft = QColor(220, 38, 38, 26);
-        c.neutralSoft = QColor(93, 106, 126, 24);
-        c.selectionBg = withAlpha(c.accent, 36);
-        c.selectionText = QColor("#0f172a");
-        c.compareBg = QColor("#fef3c7");
-        c.compareText = QColor("#78350f");
     }
+    c.accent = readable(pickAccent(palette, c.dark), c.card);
+    c.accentSoft = withAlpha(c.accent, c.dark ? 48 : 28);
+    if (c.dark)
+        setTransferColors(c, 0x34d399, 0xfbbf24, 0xf87171);
+    else
+        setTransferColors(c, 0x059669, 0xb45309, 0xdc2626);
     return c;
 }
 
 QIcon icon(Icon kind, const QColor &color, int size) {
     QIcon result;
-    result.addPixmap(renderIcon(kind, color, size, 1.0), QIcon::Normal);
-    result.addPixmap(renderIcon(kind, color, size, 2.0), QIcon::Normal);
-    QColor disabled = withAlpha(color, 95);
-    result.addPixmap(renderIcon(kind, disabled, size, 1.0), QIcon::Disabled);
-    result.addPixmap(renderIcon(kind, disabled, size, 2.0), QIcon::Disabled);
+    for (auto scale : {1.0, 2.0}) {
+        const auto pixmap = renderIcon(kind, color, size, scale);
+        result.addPixmap(pixmap, QIcon::Normal);
+        result.addPixmap(pixmap, QIcon::Selected);
+        result.addPixmap(renderIcon(kind, withAlpha(color, 95), size, scale), QIcon::Disabled);
+    }
     return result;
 }
 
 QIcon entryIcon(int sftpType, const Colors &c) {
     if (sftpType == SSH_FILEXFER_TYPE_DIRECTORY)
-        return icon(Icon::Folder, c.dark ? QColor("#60a5fa") : QColor("#2563eb"), 16);
+        return icon(Icon::Folder, c.folder, 16);
     if (sftpType == SSH_FILEXFER_TYPE_SYMLINK)
         return icon(Icon::Symlink, c.textMuted, 16);
     return icon(Icon::File, c.textMuted, 16);
 }
 
 QString stylesheet(const Colors &c) {
-    QColor btnBg = c.dark ? QColor("#242a36") : QColor("#f8fafc");
-    QColor btnHover = c.dark ? QColor("#2d3544") : QColor("#eef2f8");
-    QColor btnPressed = c.dark ? QColor("#1f242f") : QColor("#e2e8f0");
-    QColor btnBorder = c.dark ? QColor("#353e4f") : QColor("#d0d7e3");
-    QColor btnDisabledBg = c.dark ? QColor("#181c24") : QColor("#f4f6fa");
-    QColor btnDisabledBorder = c.dark ? QColor("#252b37") : QColor("#e2e8f0");
-    QColor headerBg = c.dark ? QColor("#181c24") : QColor("#f8fafc");
-    QColor scrollHandle = c.dark ? QColor("#363e4f") : QColor("#cbd5e1");
-    QColor scrollHover = c.dark ? QColor("#4b556b") : QColor("#94a3b8");
-
     return QString(R"(
 QMainWindow, QDialog {
     background-color: %1;
@@ -362,6 +501,17 @@ QFrame#paneCard, QFrame#queueCard {
 QLabel {
     color: %2;
     background: transparent;
+}
+QFrame#themePreview {
+    background-color: %21;
+    border: 1px solid %18;
+    border-radius: 7px;
+}
+QLabel#previewStatus {
+    background-color: %30;
+    color: %11;
+    border-radius: 9px;
+    padding: 3px 10px;
 }
 QLabel#appTitle {
     color: %2;
@@ -629,17 +779,17 @@ QCheckBox {
              c.card.name(),              // %3
              c.cardBorder.name(),        // %4
              c.textMuted.name(),         // %5
-             btnBg.name(),               // %6
-             btnBorder.name(),           // %7
-             btnHover.name(),            // %8
+             c.btnBg.name(),             // %6
+             c.btnBorder.name(),         // %7
+             c.btnHover.name(),          // %8
              c.accent.name(),            // %9
-             btnPressed.name(),          // %10
-             c.accent.name(),            // %11
+             c.btnPressed.name(),        // %10
+             c.primary.name(),           // %11
              c.accentText.name(),        // %12
              c.accentHover.name(),       // %13
              c.accentPressed.name(),     // %14
-             rgba(c.dangerSoft),         // %15
-             c.danger.name(),            // %16
+             c.failed.bg.name(),         // %15
+             c.failed.fg.name(),         // %16
              c.inputBg.name(),           // %17
              c.inputBorder.name(),       // %18
              rgba(c.selectionBg),        // %19
@@ -647,16 +797,16 @@ QCheckBox {
              c.surface.name(),           // %21
              c.surfaceAlt.name(),        // %22
              c.surfaceHover.name(),      // %23
-             headerBg.name(),            // %24
+             c.headerBg.name(),          // %24
              rgba(c.accentSoft),         // %25
-             scrollHandle.name(),        // %26
-             scrollHover.name(),         // %27
-             btnDisabledBg.name(),       // %28
-             btnDisabledBorder.name());  // %29
+             c.scrollHandle.name(),      // %26
+             c.scrollHover.name(),       // %27
+             c.btnDisabledBg.name(),     // %28
+             c.btnDisabledBorder.name(), // %29
+             c.running.bg.name());       // %30
 }
 
-void apply(QWidget *window, Mode mode) {
-    auto c = colors(QApplication::palette(), mode);
+void apply(QWidget *window, const Colors &c) {
     QPalette pal = window->palette();
     pal.setColor(QPalette::Window, c.canvas);
     pal.setColor(QPalette::WindowText, c.text);
@@ -665,7 +815,7 @@ void apply(QWidget *window, Mode mode) {
     pal.setColor(QPalette::Text, c.text);
     pal.setColor(QPalette::Button, c.card);
     pal.setColor(QPalette::ButtonText, c.textMuted);
-    pal.setColor(QPalette::Highlight, c.accent);
+    pal.setColor(QPalette::Highlight, c.primary);
     pal.setColor(QPalette::HighlightedText, c.accentText);
     pal.setColor(QPalette::PlaceholderText, c.textMuted);
     window->setPalette(pal);
@@ -681,7 +831,8 @@ void ComboBox::paintEvent(QPaintEvent *event) {
     QComboBox::paintEvent(event);
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing, true);
-    QColor color = chevronColor.isValid() ? chevronColor : palette().color(QPalette::PlaceholderText);
+    QColor color =
+        chevronColor.isValid() ? chevronColor : palette().color(QPalette::PlaceholderText);
     if (!isEnabled())
         color.setAlpha(100);
     p.setPen(QPen(color, 1.7, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));

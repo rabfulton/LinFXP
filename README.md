@@ -36,8 +36,11 @@ Existing destination files are never overwritten.
 - Drag a column divider to resize it or double-click to fit its contents.
   Right-click a header and choose **Reset automatic widths** to give spare
   space back to filenames. Hover over a shortened filename to read it in full.
-- Click the **Settings** gear to choose **System**, **Light**, or **Dark**.
-  Enable **Shorten long filenames in the middle** to see both ends of a long
+- Open **Settings** and choose a theme to preview it across both panes and
+  the queue. **Save** keeps the theme and **Cancel** restores the previous one.
+  Alongside **System**, **Light**, and **Dark**, you can choose from
+  [eight colour schemes](screenshots/Themes.png) inspired by DeskMD.
+- Enable **Shorten long filenames in the middle** in **Settings** to see both ends of a long
   name in the file panes and transfer queue, such as `Backup_…_2026.zip`.
   This display option is off by default.
 

@@ -17,7 +17,7 @@ target_compile_options(linfxp PRIVATE -Wall -Wextra -Wpedantic)
 install(TARGETS linfxp RUNTIME DESTINATION bin)
 install(FILES packaging/linfxp.desktop DESTINATION share/applications)
 install(FILES README.md CHANGELOG.md DESTINATION share/doc/linfxp)
-install(FILES screenshots/Screenshot.png DESTINATION share/doc/linfxp/screenshots)
+install(FILES screenshots/Screenshot.png screenshots/Themes.png DESTINATION share/doc/linfxp/screenshots)
 install(FILES LICENSE DESTINATION share/licenses/linfxp)
 
 set(CPACK_PACKAGE_NAME "linfxp")

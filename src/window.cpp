@@ -42,29 +42,12 @@
 #include <QtConcurrent>
 
 namespace {
-struct StatusStyle {
-    QColor fg;
-    QColor bg;
-};
-
-StatusStyle statusStyle(const QString &state, const Theme::Colors &c) {
-    if (state == "Completed")
-        return {c.success, c.successSoft};
-    if (state == "Running" || state == "Dispatching" || state == "Starting")
-        return {c.accent, c.accentSoft};
-    if (state == "Queued" || state == "Remote queue" || state == "Waiting")
-        return {c.warning, c.warningSoft};
-    if (state == "Failed" || state == "Uncertain")
-        return {c.danger, c.dangerSoft};
-    return {c.textMuted, c.neutralSoft};
-}
-
 class QueueStatusDelegate : public QStyledItemDelegate {
-    std::function<Theme::Mode()> modeProvider;
+    const Theme::Colors &colors;
 
   public:
-    explicit QueueStatusDelegate(std::function<Theme::Mode()> mode, QObject *parent = nullptr)
-        : QStyledItemDelegate(parent), modeProvider(std::move(mode)) {}
+    explicit QueueStatusDelegate(const Theme::Colors &palette, QObject *parent)
+        : QStyledItemDelegate(parent), colors(palette) {}
 
     QSize sizeHint(const QStyleOptionViewItem &option, const QModelIndex &index) const override {
         QSize s = QStyledItemDelegate::sizeHint(option, index);
@@ -78,14 +61,14 @@ class QueueStatusDelegate : public QStyledItemDelegate {
         QStyleOptionViewItem opt(option);
         initStyleOption(&opt, index);
         opt.text.clear();
-        QApplication::style()->drawControl(QStyle::CE_ItemViewItem, &opt, painter, opt.widget);
+        auto viewStyle = opt.widget ? opt.widget->style() : QApplication::style();
+        viewStyle->drawControl(QStyle::CE_ItemViewItem, &opt, painter, opt.widget);
 
         const QString text = index.data(Qt::DisplayRole).toString();
         if (text.isEmpty())
             return;
 
-        auto c = Theme::colors(QApplication::palette(), modeProvider());
-        auto st = statusStyle(text, c);
+        const auto &st = colors.transfer(text);
 
         painter->save();
         painter->setRenderHint(QPainter::Antialiasing, true);
@@ -125,11 +108,11 @@ class QueueStatusDelegate : public QStyledItemDelegate {
 };
 
 class QueueProgressDelegate : public QStyledItemDelegate {
-    std::function<Theme::Mode()> modeProvider;
+    const Theme::Colors &colors;
 
   public:
-    explicit QueueProgressDelegate(std::function<Theme::Mode()> mode, QObject *parent = nullptr)
-        : QStyledItemDelegate(parent), modeProvider(std::move(mode)) {}
+    explicit QueueProgressDelegate(const Theme::Colors &palette, QObject *parent)
+        : QStyledItemDelegate(parent), colors(palette) {}
 
     QSize sizeHint(const QStyleOptionViewItem &option, const QModelIndex &index) const override {
         QSize s = QStyledItemDelegate::sizeHint(option, index);
@@ -143,9 +126,9 @@ class QueueProgressDelegate : public QStyledItemDelegate {
         QStyleOptionViewItem opt(option);
         initStyleOption(&opt, index);
         opt.text.clear();
-        QApplication::style()->drawControl(QStyle::CE_ItemViewItem, &opt, painter, opt.widget);
+        auto viewStyle = opt.widget ? opt.widget->style() : QApplication::style();
+        viewStyle->drawControl(QStyle::CE_ItemViewItem, &opt, painter, opt.widget);
 
-        auto c = Theme::colors(QApplication::palette(), modeProvider());
         const int progress = qBound(0, index.data(Qt::UserRole).toInt(), 1000);
         const QString text = opt.fontMetrics.elidedText(
             index.data(Qt::DisplayRole).toString(), Qt::ElideRight, qMax(0, opt.rect.width() - 18));
@@ -159,29 +142,18 @@ class QueueProgressDelegate : public QStyledItemDelegate {
                      qMax(20.0, opt.rect.width() - 12.0), barHeight);
         const qreal radius = barHeight / 2.0;
 
-        QColor trackBg = c.dark ? QColor("#232936") : QColor("#e6ecf4");
-        QColor fillColor = c.accent;
-        if (state == "Completed")
-            fillColor = c.dark ? QColor("#059669") : c.success;
-        else if (state == "Failed" || state == "Uncertain")
-            fillColor = c.dark ? QColor("#dc2626") : c.danger;
-        else if (state == "Cancelled" || state == "Skipped")
-            fillColor = c.textMuted;
-
+        const auto &style = colors.transfer(state);
         painter->setPen(Qt::NoPen);
-        painter->setBrush(trackBg);
+        painter->setBrush(colors.track);
         painter->drawRoundedRect(track, radius, radius);
 
-        const qreal fillWidth = progress > 0 ? track.width() * (progress / 1000.0) : 0.0;
-        if (fillWidth > 0.5) {
-            QPainterPath clip;
-            clip.addRoundedRect(track, radius, radius);
+        const qreal fillWidth = track.width() * progress / 1000.0;
+        if (progress > 0) {
+            QPainterPath outline;
+            outline.addRoundedRect(track, radius, radius);
             painter->save();
-            painter->setClipPath(clip);
-            painter->setBrush(fillColor);
-            painter->drawRoundedRect(
-                QRectF(track.left(), track.top(), qMax(fillWidth, barHeight * 0.6), track.height()),
-                radius, radius);
+            painter->setClipPath(outline, Qt::IntersectClip);
+            painter->fillRect(QRectF(track.topLeft(), QSizeF(fillWidth, track.height())), style.fg);
             painter->restore();
         }
 
@@ -190,25 +162,19 @@ class QueueProgressDelegate : public QStyledItemDelegate {
         font.setWeight(QFont::Medium);
         painter->setFont(font);
 
-        const QColor baseTextColor = c.dark ? c.text : QColor("#243042");
-        if (fillWidth > 0.5) {
+        // Clip the two text colours at the exact edge of the progress fill.
+        auto drawText = [&](qreal start, qreal width, const QColor &color) {
+            if (width <= 0)
+                return;
             painter->save();
-            painter->setClipRect(QRectF(track.left(), track.top(), fillWidth, track.height()));
-            painter->setPen(Qt::white);
+            painter->setClipRect(QRectF(track.left() + start, track.top(), width, track.height()),
+                                 Qt::IntersectClip);
+            painter->setPen(color);
             painter->drawText(track, Qt::AlignCenter, text);
             painter->restore();
-
-            painter->save();
-            painter->setClipRect(QRectF(track.left() + fillWidth, track.top(),
-                                        track.width() - fillWidth, track.height()));
-            painter->setPen(baseTextColor);
-            painter->drawText(track, Qt::AlignCenter, text);
-            painter->restore();
-        } else {
-            painter->setPen(c.textMuted);
-            painter->drawText(track, Qt::AlignCenter, text);
-        }
-
+        };
+        drawText(0, fillWidth, colors.accentText);
+        drawText(fillWidth, track.width() - fillWidth, colors.text);
         painter->restore();
     }
 };
@@ -296,7 +262,7 @@ Window::Window() {
         jobs = obj["jobs"].toArray();
         sessions = obj["sessions"].toObject();
         paneSelections = obj["panes"].toObject();
-        themeMode = Theme::modeFromString(obj["theme"].toString());
+        displayedTheme = themeMode = Theme::modeFromString(obj["theme"].toString());
         middleEllipsis = obj["middle_ellipsis"].toBool();
     }
     auto central = new QWidget;
@@ -404,9 +370,8 @@ Window::Window() {
         tree->setItemDelegateForColumn(
             0, new FilenameDelegate([this] { return middleEllipsis; }, tree));
     queue->headerItem()->setTextAlignment(4, Qt::AlignRight | Qt::AlignVCenter);
-    auto currentThemeMode = [this] { return themeMode; };
-    queue->setItemDelegateForColumn(2, new QueueStatusDelegate(currentThemeMode, queue));
-    queue->setItemDelegateForColumn(3, new QueueProgressDelegate(currentThemeMode, queue));
+    queue->setItemDelegateForColumn(2, new QueueStatusDelegate(appearance, queue));
+    queue->setItemDelegateForColumn(3, new QueueProgressDelegate(appearance, queue));
     connect(queue, &QTreeWidget::itemDoubleClicked, this,
             [this](QTreeWidgetItem *, int) { showTransferDetails(); });
     queue->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -426,7 +391,7 @@ Window::Window() {
 #if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
     if (auto *hints = QGuiApplication::styleHints()) {
         connect(hints, &QStyleHints::colorSchemeChanged, this, [this] {
-            if (themeMode == Theme::Mode::System)
+            if (displayedTheme == Theme::Mode::System)
                 applyTheme();
         });
     }
@@ -538,6 +503,7 @@ QWidget *Window::makePane(Pane &p) {
 
 void Window::showSettings() {
     QDialog dialog(this);
+    dialog.setAttribute(Qt::WA_WindowPropagation);
     dialog.setObjectName("settingsDialog");
     dialog.setWindowTitle("Settings");
     dialog.setMinimumWidth(400);
@@ -548,11 +514,7 @@ void Window::showSettings() {
     auto form = new QFormLayout;
     auto theme = new Theme::ComboBox;
     theme->setObjectName("themeSelector");
-    theme->setChevronColor(Theme::colors(QApplication::palette(), themeMode).textMuted);
-    theme->addItem("System", "system");
-    theme->addItem("Light", "light");
-    theme->addItem("Dark", "dark");
-    theme->setCurrentIndex(theme->findData(Theme::modeToString(themeMode)));
+    Theme::populateSelector(theme, themeMode);
     form->addRow("&Theme", theme);
     layout->addLayout(form);
 
@@ -569,35 +531,55 @@ void Window::showSettings() {
     };
     connect(filenames, &QCheckBox::toggled, preview, updatePreview);
     updatePreview(middleEllipsis);
-    auto exampleRow = new QHBoxLayout;
-    auto label = new QLabel("Preview");
-    label->setObjectName("mutedInfo");
-    exampleRow->addWidget(label);
+    layout->addWidget(filenames);
+
+    // Preview the pending theme and filename preference together in a sample queue row.
+    auto sample = new QFrame;
+    sample->setObjectName("themePreview");
+    auto exampleRow = new QHBoxLayout(sample);
+    exampleRow->setContentsMargins(12, 10, 12, 10);
+    auto fileIcon = new QLabel;
+    auto status = new QLabel("Running");
+    status->setObjectName("previewStatus");
+    exampleRow->addWidget(fileIcon);
     exampleRow->addWidget(preview, 1);
-    auto fileOptions = new QVBoxLayout;
-    fileOptions->setSpacing(6);
-    fileOptions->addWidget(filenames);
-    fileOptions->addLayout(exampleRow);
-    layout->addLayout(fileOptions);
+    exampleRow->addWidget(status);
+    auto previewTheme = [this, theme, fileIcon, filenames] {
+        const auto mode = Theme::modeFromString(theme->currentData().toString());
+        if (displayedTheme != mode) {
+            displayedTheme = mode;
+            applyTheme();
+        }
+        theme->setChevronColor(appearance.textMuted);
+        // Native check indicators draw from the widget palette even with a stylesheet.
+        filenames->setPalette(palette());
+        fileIcon->setPixmap(Theme::icon(Theme::Icon::File, appearance.primary).pixmap(16, 16));
+    };
+    connect(theme, &QComboBox::currentIndexChanged, sample, previewTheme);
+    previewTheme();
+    layout->addWidget(sample);
 
     auto controls = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
     controls->button(QDialogButtonBox::Save)->setProperty("variant", "primary");
     connect(controls, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     connect(controls, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     layout->addWidget(controls);
-    if (dialog.exec() != QDialog::Accepted)
+    if (dialog.exec() != QDialog::Accepted) {
+        setThemeMode(themeMode);
         return;
+    }
     if (middleEllipsis != filenames->isChecked()) {
         middleEllipsis = filenames->isChecked();
         for (auto tree : {left.tree, right.tree, queue})
             tree->viewport()->update();
     }
-    setThemeMode(Theme::modeFromString(theme->currentData().toString()), true);
+    setThemeMode(displayedTheme, true);
 }
 
 void Window::setThemeMode(Theme::Mode mode, bool persist) {
-    if (themeMode != mode) {
-        themeMode = mode;
+    themeMode = mode;
+    if (displayedTheme != mode) {
+        displayedTheme = mode;
         applyTheme();
     }
     if (persist)
@@ -608,7 +590,8 @@ void Window::applyTheme() {
     if (applyingTheme)
         return;
     applyingTheme = true;
-    auto c = Theme::colors(QApplication::palette(), themeMode);
+    appearance = Theme::colors(QApplication::palette(), displayedTheme);
+    const auto &c = appearance;
     setWindowIcon(Theme::icon(Theme::Icon::App, c.accent, 32));
     if (logoLabel)
         logoLabel->setPixmap(Theme::icon(Theme::Icon::App, c.accent, 30).pixmap(30, 30));
@@ -627,9 +610,10 @@ void Window::applyTheme() {
     if (retryButton)
         retryButton->setIcon(Theme::icon(Theme::Icon::Retry, c.text, 15));
     if (cancelButton)
-        cancelButton->setIcon(Theme::icon(Theme::Icon::Cancel, c.danger, 15));
+        cancelButton->setIcon(Theme::icon(Theme::Icon::Cancel, c.failed.fg, 15));
     if (clearButton)
         clearButton->setIcon(Theme::icon(Theme::Icon::Clear, c.textMuted, 15));
+    QHash<int, QIcon> entryIcons;
     for (Pane *p : {&left, &right}) {
         if (auto *combo = dynamic_cast<Theme::ComboBox *>(p->profile))
             combo->setChevronColor(c.textMuted);
@@ -644,8 +628,12 @@ void Window::applyTheme() {
         for (int row = 0; row < p->tree->topLevelItemCount(); ++row) {
             auto item = p->tree->topLevelItem(row);
             int entryIdx = item->data(0, Qt::UserRole).toInt();
-            if (entryIdx >= 0 && entryIdx < p->entries.size())
-                item->setIcon(0, Theme::entryIcon(p->entries[entryIdx].type, c));
+            if (entryIdx >= 0 && entryIdx < p->entries.size()) {
+                int type = p->entries[entryIdx].type;
+                if (!entryIcons.contains(type))
+                    entryIcons.insert(type, Theme::entryIcon(type, c));
+                item->setIcon(0, entryIcons.value(type));
+            }
             if (comparisonActive && item->data(0, Qt::BackgroundRole).isValid()) {
                 for (int column = 0; column < p->tree->columnCount(); ++column) {
                     item->setBackground(column, c.compareBg);
@@ -654,7 +642,7 @@ void Window::applyTheme() {
             }
         }
     }
-    Theme::apply(this, themeMode);
+    Theme::apply(this, c);
     if (queue)
         queue->viewport()->update();
     applyingTheme = false;
@@ -742,6 +730,7 @@ Profile Window::credentials(Profile p) {
 }
 void Window::manageConnections(Pane &origin) {
     QDialog dialog(this);
+    dialog.setAttribute(Qt::WA_WindowPropagation);
     dialog.setObjectName("connectionsDialog");
     dialog.setWindowTitle("Connections");
     dialog.resize(620, 380);
@@ -810,6 +799,7 @@ void Window::manageConnections(Pane &origin) {
 }
 void Window::manageSessions() {
     QDialog dialog(this);
+    dialog.setAttribute(Qt::WA_WindowPropagation);
     dialog.setWindowTitle("Sessions");
     dialog.setObjectName("sessionsDialog");
     dialog.resize(620, 390);
@@ -954,6 +944,7 @@ void Window::editProfile(const QString &id) {
         QMessageBox::warning(this, "Keyring", e.what());
     }
     QDialog dialog(this);
+    dialog.setAttribute(Qt::WA_WindowPropagation);
     dialog.setWindowTitle(existing ? "Edit saved connection" : "New saved connection");
     dialog.setMinimumWidth(540);
     auto layout = new QVBoxLayout(&dialog);
@@ -969,7 +960,7 @@ void Window::editProfile(const QString &id) {
     port->setValue(p.port);
     auto path = new QLineEdit(p.path);
     auto auth = new Theme::ComboBox;
-    auth->setChevronColor(Theme::colors(QApplication::palette(), themeMode).textMuted);
+    auth->setChevronColor(appearance.textMuted);
     auth->addItems({"Password", "SSH key / agent"});
     auth->setCurrentIndex(p.password ? 0 : 1);
     auto key = new QLineEdit(p.key);
@@ -986,6 +977,7 @@ void Window::editProfile(const QString &id) {
     secret->setEchoMode(QLineEdit::Password);
     secret->setPlaceholderText("Password or private-key passphrase");
     auto remember = new QCheckBox("Remember secret in the desktop keyring");
+    remember->setPalette(palette());
     remember->setObjectName("rememberSecret");
     remember->setChecked(true);
     form->addRow("Name", name);
@@ -1167,7 +1159,7 @@ void Window::renderDirectory(Pane &p) {
     auto order = p.tree->header()->sortIndicatorOrder();
     p.tree->setSortingEnabled(false);
     p.tree->clear();
-    auto c = Theme::colors(QApplication::palette(), themeMode);
+    const auto &c = appearance;
     for (int index = 0; index < p.entries.size(); ++index) {
         const Entry &entry = p.entries[index];
         if (!p.showHidden && entry.name.startsWith('.'))
@@ -1228,7 +1220,7 @@ void Window::compareDirectories() {
         return result;
     };
     const auto leftNames = names(left), rightNames = names(right);
-    auto c = Theme::colors(QApplication::palette(), themeMode);
+    const auto &c = appearance;
     auto highlight = [&c](Pane &pane, const QSet<QString> &other) {
         int missing = 0;
         for (int row = 0; row < pane.tree->topLevelItemCount(); ++row) {
@@ -2114,23 +2106,13 @@ void Window::demo() {
         if (p->browseLocalButton)
             p->browseLocalButton->setEnabled(false);
     }
-    auto c = Theme::colors(QApplication::palette(), themeMode);
-    for (const QString &name :
-         {QString("Backups"), QString("Photos"), QString("Projects"), QString("archive.tar.zst")}) {
-        auto item = new QTreeWidgetItem(
-            left.tree, {name, name.contains('.') ? "2.4 GiB" : "Folder", "2026-10-13 16:30"});
-        for (int column : {1, 2})
-            item->setTextAlignment(column, Qt::AlignRight | Qt::AlignVCenter);
-        item->setIcon(0, Theme::entryIcon(name.contains('.') ? SSH_FILEXFER_TYPE_REGULAR
-                                                             : SSH_FILEXFER_TYPE_DIRECTORY,
-                                          c));
-    }
-    auto destItem = new QTreeWidgetItem(right.tree, {"Downloads", "Folder", "2026-10-13 15:00"});
-    for (int column : {1, 2})
-        destItem->setTextAlignment(column, Qt::AlignRight | Qt::AlignVCenter);
-    destItem->setIcon(0, Theme::entryIcon(SSH_FILEXFER_TYPE_DIRECTORY, c));
-    left.tree->fitColumns();
-    right.tree->fitColumns();
+    const auto date = QDateTime(QDate(2026, 10, 13), QTime(16, 30)).toSecsSinceEpoch();
+    displayDirectory(left,
+                     {{"Backups", 0, quint32(date), SSH_FILEXFER_TYPE_DIRECTORY},
+                      {"Photos", 0, quint32(date), SSH_FILEXFER_TYPE_DIRECTORY},
+                      {"Projects", 0, quint32(date), SSH_FILEXFER_TYPE_DIRECTORY},
+                      {"archive.tar.zst", 2576980378, quint32(date), SSH_FILEXFER_TYPE_REGULAR}});
+    displayDirectory(right, {{"Downloads", 0, quint32(date - 5400), SSH_FILEXFER_TYPE_DIRECTORY}});
     auto j = QJsonObject{
         {"id", "preview"},
         {"label", "Photos"},

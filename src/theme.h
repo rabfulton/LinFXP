@@ -12,6 +12,14 @@ enum class Mode {
     System,
     Light,
     Dark,
+    Cappuccino,
+    Forest,
+    TokyoNight,
+    Nord,
+    GruvboxDark,
+    Dracula,
+    SolarizedLight,
+    LatteCream,
 };
 
 enum class Icon {
@@ -34,6 +42,10 @@ enum class Icon {
     Settings,
 };
 
+struct TransferColors {
+    QColor fg, bg;
+};
+
 struct Colors {
     bool dark = false;
     QColor canvas;
@@ -46,18 +58,19 @@ struct Colors {
     QColor inputBorder;
     QColor text;
     QColor textMuted;
+    QColor headerBg;
+    QColor btnBg, btnHover, btnPressed, btnBorder, btnDisabledBg, btnDisabledBorder;
+    QColor scrollHandle, scrollHover;
+    QColor track;
+    QColor folder;
+    QColor primary;
     QColor accent;
     QColor accentHover;
     QColor accentPressed;
     QColor accentSoft;
     QColor accentText;
-    QColor success;
-    QColor successSoft;
-    QColor warning;
-    QColor warningSoft;
-    QColor danger;
-    QColor dangerSoft;
-    QColor neutralSoft;
+    TransferColors running, completed, pending, failed, inactive;
+    const TransferColors &transfer(const QString &state) const;
     QColor selectionBg;
     QColor selectionText;
     QColor compareBg;
@@ -67,8 +80,9 @@ struct Colors {
 Mode modeFromString(const QString &value);
 QString modeToString(Mode mode);
 Colors colors(const QPalette &palette, Mode mode = Mode::System);
+void populateSelector(QComboBox *selector, Mode current);
 QString stylesheet(const Colors &c);
-void apply(QWidget *window, Mode mode = Mode::System);
+void apply(QWidget *window, const Colors &colors);
 QIcon icon(Icon kind, const QColor &color, int size = 16);
 QIcon entryIcon(int sftpType, const Colors &c);
 

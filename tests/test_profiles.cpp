@@ -15,6 +15,7 @@
 #include <QStatusBar>
 #include <QTemporaryDir>
 #include <QTest>
+#include <cmath>
 #include <memory>
 
 class ConnectionProfileTests : public QObject {
@@ -101,19 +102,33 @@ class ConnectionProfileTests : public QObject {
                 QCOMPARE(theme->currentData().toString(), Theme::modeToString(target.themeMode));
                 QCOMPARE(filenames->isChecked(), target.middleEllipsis);
                 QCOMPARE(preview->text().endsWith(".zip"), target.middleEllipsis);
+                const auto savedMode = target.themeMode;
                 theme->setCurrentIndex(theme->findData(mode));
+                QCOMPARE(target.displayedTheme, Theme::modeFromString(mode));
+                QCOMPARE(target.palette().color(QPalette::Window), target.appearance.canvas);
                 filenames->setChecked(shorten);
                 QVERIFY(preview->text().startsWith("Backup"));
                 QCOMPARE(preview->text().endsWith(".zip"), shorten);
+                // Queue updates can save state while the modal preview is open.
+                target.save();
+                QFile file(target.configPath);
+                QVERIFY(file.open(QIODevice::ReadOnly));
+                const auto state = QJsonDocument::fromJson(file.readAll()).object();
+                QCOMPARE(Theme::modeFromString(state["theme"].toString()), savedMode);
                 close.dismiss();
                 controls->button(action)->click();
             });
             target.settingsButton->click();
+            QCOMPARE(target.displayedTheme, target.themeMode);
+            QCOMPARE(target.palette().color(QPalette::Window),
+                     Theme::colors(QApplication::palette(), target.themeMode).canvas);
         };
         edit(window, "light", true, QDialogButtonBox::Cancel);
         QCOMPARE(window.themeMode, Theme::Mode::System);
         QVERIFY(!window.middleEllipsis);
         edit(window, "dark", true, QDialogButtonBox::Save);
+        QCOMPARE(window.themeMode, Theme::Mode::Dark);
+        edit(window, "forest", false, QDialogButtonBox::Cancel);
         QCOMPARE(window.themeMode, Theme::Mode::Dark);
         QVERIFY(window.middleEllipsis);
         Window reopened;
@@ -122,10 +137,82 @@ class ConnectionProfileTests : public QObject {
         QVERIFY(reopened.middleEllipsis);
         edit(reopened, "light", true, QDialogButtonBox::Save);
         QCOMPARE(reopened.themeMode, Theme::Mode::Light);
-        edit(reopened, "system", false, QDialogButtonBox::Save);
+        edit(reopened, "dracula", true, QDialogButtonBox::Save);
+        Window named;
+        named.timer.stop();
+        QCOMPARE(named.displayedTheme, Theme::Mode::Dracula);
+        edit(named, "system", false, QDialogButtonBox::Save);
         Window reset;
         QCOMPARE(reset.themeMode, Theme::Mode::System);
         QVERIFY(!reset.middleEllipsis);
+    }
+
+    void themeContrastAndQueueRendering() {
+        auto luminance = [](QColor c) {
+            auto linear = [](double v) {
+                return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4);
+            };
+            return 0.2126 * linear(c.redF()) + 0.7152 * linear(c.greenF()) +
+                   0.0722 * linear(c.blueF());
+        };
+        auto contrast = [&](QColor a, QColor b) {
+            const double x = luminance(a), y = luminance(b);
+            return (qMax(x, y) + 0.05) / (qMin(x, y) + 0.05);
+        };
+        Window window;
+        window.timer.stop();
+        auto tree = window.queue;
+        auto row = new QTreeWidgetItem(tree, {"file", "route", "Running", "50%"});
+        row->setData(3, Qt::UserRole, 500);
+        window.show();
+        auto renderSelected = [tree](int column) {
+            QStyleOptionViewItem option;
+            option.initFrom(tree);
+            option.widget = tree;
+            option.state |= QStyle::State_Selected;
+            option.rect = QRect(0, 0, 180, 32);
+            QImage image(option.rect.size(), QImage::Format_RGB32);
+            image.fill(Qt::black);
+            QPainter painter(&image);
+            auto index = tree->model()->index(0, column);
+            tree->itemDelegateForIndex(index)->paint(&painter, option, index);
+            painter.end();
+            return image;
+        };
+        QComboBox selector;
+        Theme::populateSelector(&selector, Theme::Mode::System);
+        QCOMPARE(selector.count(), 11);
+        QCOMPARE(Theme::modeFromString("missing"), Theme::Mode::System);
+        QSet<QString> ids;
+        for (int i = 0; i < selector.count(); ++i) {
+            const auto id = selector.itemData(i).toString();
+            const auto mode = Theme::modeFromString(id);
+            QCOMPARE(Theme::modeToString(mode), id);
+            QVERIFY(!ids.contains(id));
+            ids.insert(id);
+            QVERIFY(!selector.itemIcon(i).isNull());
+            window.setThemeMode(mode);
+            const auto &c = window.appearance;
+            QVERIFY2(contrast(c.text, c.track) >= 4.5, qPrintable(id));
+            QVERIFY2(contrast(c.selectionText, c.selectionBg) >= 4.5, qPrintable(id));
+            QVERIFY2(contrast(c.compareText, c.compareBg) >= 4.5, qPrintable(id));
+            for (const auto &style : {c.running, c.completed, c.pending, c.failed, c.inactive}) {
+                QVERIFY2(contrast(style.fg, style.bg) >= 4.5, qPrintable(id));
+                QVERIFY2(contrast(style.fg, c.accentText) >= 4.5, qPrintable(id));
+                QVERIFY2(contrast(style.fg, c.track) >= 3.0, qPrintable(id));
+            }
+            for (auto state : {"Running", "Completed", "Queued", "Failed", "Cancelled"}) {
+                row->setText(2, state);
+                const auto &style = c.transfer(state);
+                const auto status = renderSelected(2);
+                const auto bar = renderSelected(3);
+                QCOMPARE(status.pixelColor(2, 15), c.selectionBg);
+                QCOMPARE(bar.pixelColor(2, 15), c.selectionBg);
+                QCOMPARE(status.pixelColor(15, 15), style.fg);
+                QCOMPARE(bar.pixelColor(20, 15), style.fg);
+                QCOMPARE(bar.pixelColor(160, 15), c.track);
+            }
+        }
     }
 
     void shorteningOnlyChangesDisplayedFilenames() {

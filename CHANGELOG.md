@@ -2,8 +2,9 @@
 
 ## Unreleased
 
-- Replace the theme switch with a Settings dialog. Choose a theme and
-  optionally shorten long filenames in the middle in both panes and the queue.
+- Preview themes live in Settings, including eight new colour schemes inspired
+  by DeskMD. Transfer status badges, progress bars and icons follow the theme.
+- Optionally shorten long filenames in the middle in both panes and the queue.
 - Remove redundant pane headings, show a placeholder in empty connection
   selectors, and open local folders automatically.
 - Add a per-pane **Show hidden files** option to the file list context menu.

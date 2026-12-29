@@ -61,7 +61,10 @@ class Window : public QMainWindow {
     QPushButton *retryButton = nullptr;
     QPushButton *cancelButton = nullptr;
     QPushButton *clearButton = nullptr;
+    // Background queue updates save themeMode, never an unconfirmed preview.
     Theme::Mode themeMode = Theme::Mode::System;
+    Theme::Mode displayedTheme = Theme::Mode::System;
+    Theme::Colors appearance;
     bool middleEllipsis = false;
     QTimer timer;
     QString configPath;
