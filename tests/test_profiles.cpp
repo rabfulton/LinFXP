@@ -7,6 +7,7 @@
 #include <QDir>
 #include <QFile>
 #include <QHeaderView>
+#include <QInputDialog>
 #include <QJsonDocument>
 #include <QListWidget>
 #include <QPainter>
@@ -887,6 +888,169 @@ class ConnectionProfileTests : public QObject {
         QCOMPARE(window.queue->topLevelItemCount(), 0);
     }
 
+    void paneActionsAndDeleteConfirmation() {
+        const QString path = directory->path() + "/actions";
+        QVERIFY(QDir().mkpath(path));
+        QFile file(path + "/report.final.txt");
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("keep until confirmed");
+        file.close();
+        Window window;
+        window.timer.stop();
+        window.restoreSession({{"left_profile", "__local__"},
+                               {"left_path", path},
+                               {"right_profile", "__local__"},
+                               {"right_path", path}});
+        window.show();
+        QTRY_VERIFY(window.left.ready() && window.right.ready());
+        auto tree = window.right.tree;
+        tree->setFocus();
+        tree->setCurrentItem(tree->topLevelItem(0));
+        QTRY_VERIFY(tree->hasFocus());
+        auto actions = [&](bool onItem) {
+            QMenu menu;
+            window.directoryActions(menu, window.right, onItem);
+            QStringList result;
+            for (auto action : menu.actions())
+                if (!action->isSeparator())
+                    result.append(action->text());
+            return result;
+        };
+        QCOMPARE(actions(false), QStringList({"New folder…", "Select all", "Invert selection",
+                                              "Show hidden files"}));
+        QCOMPARE(actions(true),
+                 QStringList({"Queue selected", "New folder…", "Rename", "Delete…", "Select all",
+                              "Invert selection", "Show hidden files"}));
+        QTest::keyClick(tree, Qt::Key_F2);
+        auto editor = tree->findChild<QLineEdit *>();
+        QVERIFY(editor);
+        QTRY_COMPARE(editor->selectedText(), "report.final");
+        QTest::keyClick(editor, Qt::Key_Delete);
+        QCOMPARE(editor->text(), ".txt");
+        QTest::keyClick(editor, Qt::Key_Escape);
+        QTRY_VERIFY(tree->hasFocus());
+        QVERIFY(file.exists());
+        QTest::keyClick(tree, Qt::Key_F2);
+        auto rename = qobject_cast<QLineEdit *>(QApplication::focusWidget());
+        QVERIFY(rename);
+        rename->setText("renamed.txt");
+        QTest::keyClick(rename, Qt::Key_Return);
+        QTRY_COMPARE(window.tasks, 0);
+        QVERIFY(!file.exists());
+        QVERIFY(QFile::exists(path + "/renamed.txt"));
+        QCOMPARE(window.left.tree->topLevelItem(0)->text(0), "renamed.txt");
+        QCOMPARE(tree->selectedItems().size(), 1);
+        QCOMPARE(tree->selectedItems().first()->text(0), "renamed.txt");
+
+        QTimer::singleShot(0, &window, [] {
+            auto input = qobject_cast<QInputDialog *>(QApplication::activeModalWidget());
+            Q_ASSERT(input);
+            input->setTextValue("new.folder");
+            input->accept();
+        });
+        QTest::keyClick(tree, Qt::Key_N, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_COMPARE(window.tasks, 0);
+        QVERIFY(QDir(path + "/new.folder").exists());
+        QCOMPARE(tree->selectedItems().size(), 1);
+        QCOMPARE(tree->selectedItems().first()->text(0), "new.folder");
+        // The offscreen plugin doesn't reactivate the parent after a modal dialog.
+        window.activateWindow();
+        tree->setFocus();
+        QTRY_VERIFY_WITH_TIMEOUT(tree->hasFocus(), 500);
+        QTest::keyClick(tree, Qt::Key_I, Qt::ControlModifier);
+        QCOMPARE(tree->selectedItems().size(), 1);
+        QCOMPARE(tree->selectedItems().first()->text(0), "renamed.txt");
+        QTest::keyClick(tree, Qt::Key_A, Qt::ControlModifier);
+        QCOMPARE(tree->selectedItems().size(), 2);
+        QVERIFY(!actions(true).contains("Rename"));
+        auto confirm = [&](bool accept) {
+            window.activateWindow();
+            tree->setFocus();
+            QTRY_VERIFY_WITH_TIMEOUT(tree->hasFocus(), 500);
+            bool shown = false;
+            QTimer::singleShot(0, &window, [&] {
+                auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                Q_ASSERT(dialog);
+                auto close = qScopeGuard([dialog] { dialog->reject(); });
+                shown = true;
+                QCOMPARE(dialog->objectName(), "confirmDelete");
+                QCOMPARE(dialog->findChild<QListWidget *>()->count(), 2);
+                auto buttons = dialog->findChild<QDialogButtonBox *>();
+                QVERIFY(buttons->button(QDialogButtonBox::Cancel)->isDefault());
+                QString text;
+                for (auto label : dialog->findChildren<QLabel *>())
+                    text += label->text();
+                QVERIFY(text.contains(path));
+                QVERIFY(text.contains("This computer"));
+                QVERIFY(text.contains("hidden files"));
+                close.dismiss();
+                if (accept)
+                    dialog->findChild<QPushButton *>("confirmDeleteButton")->click();
+                else
+                    buttons->button(QDialogButtonBox::Cancel)->click();
+            });
+            QTest::keyClick(tree, Qt::Key_Delete);
+            QVERIFY(shown);
+        };
+        confirm(false);
+        QCOMPARE(window.tasks, 0);
+        QVERIFY(QFile::exists(path + "/renamed.txt"));
+        QVERIFY(QDir(path + "/new.folder").exists());
+        confirm(true);
+        QTRY_COMPARE(window.tasks, 0);
+        QVERIFY(!QFile::exists(path + "/renamed.txt"));
+        QVERIFY(!QDir(path + "/new.folder").exists());
+        QCOMPARE(tree->topLevelItemCount(), 0);
+        QCOMPARE(window.left.tree->topLevelItemCount(), 0);
+        QVERIFY(QDir().mkpath(path + "/subfolder"));
+        window.activateWindow();
+        tree->setFocus();
+        QTRY_VERIFY_WITH_TIMEOUT(tree->hasFocus(), 500);
+        QTest::keyClick(tree, Qt::Key_F5);
+        QTRY_COMPARE(tree->topLevelItemCount(), 1);
+        tree->setCurrentItem(tree->topLevelItem(0));
+        QTest::keyClick(tree, Qt::Key_Return);
+        QTRY_COMPARE(window.right.loadedPath, path + "/subfolder");
+    }
+
+    void localFileOperationsRespectBoundaries() {
+        const auto root = directory->path();
+        Connection c(Profile::thisComputer(), {});
+        c.createFolder(root, "safe");
+        c.createFolder(root, "remove");
+        c.createFolder(root + "/remove", ".hidden");
+        QVERIFY(QFile::link(root + "/safe", root + "/remove/link"));
+        QVERIFY_EXCEPTION_THROWN(c.createFolder(root, "../escape"), std::runtime_error);
+        QVERIFY_EXCEPTION_THROWN(c.renameEntry(root, "remove", "safe"), std::runtime_error);
+        QVERIFY_EXCEPTION_THROWN(c.renameEntry(root, "safe", "nested/name"), std::runtime_error);
+        QVERIFY_EXCEPTION_THROWN(c.deleteEntries(root, {{"..", 0, 0, SSH_FILEXFER_TYPE_DIRECTORY}}),
+                                 std::runtime_error);
+        c.renameEntry(root, "remove", "renamed");
+        c.deleteEntries(root, {{"renamed", 0, 0, SSH_FILEXFER_TYPE_DIRECTORY}});
+        QVERIFY(QDir(root + "/safe").exists());
+        QVERIFY(!QDir(root + "/renamed").exists());
+    }
+
+    void sftpFileOperations() {
+        if (!qEnvironmentVariableIsSet("LINFXP_TEST_PORT"))
+            QSKIP("This integration check is invoked by the localhost SSH test suite");
+        Profile server;
+        server.host = "127.0.0.1";
+        server.user = "test";
+        server.secret = "test-secret";
+        server.port = qEnvironmentVariableIntValue("LINFXP_TEST_PORT");
+        Connection c(server, [](const QString &, const QString &) { return false; });
+        const QString root = "/manage-test";
+        c.createFolder(root, "new");
+        c.renameEntry(root, "new", "renamed");
+        c.renameEntry(root, "sample.txt", "report.txt");
+        QVERIFY_EXCEPTION_THROWN(c.renameEntry(root, "report.txt", "renamed"), std::runtime_error);
+        const auto entries = c.list(root);
+        QCOMPARE(entries.size(), 3);
+        c.deleteEntries(root, entries);
+        QVERIFY(c.list(root).isEmpty());
+    }
+
     void contextMenusAndSimplifiedLabels() {
         Window window;
         window.timer.stop();
@@ -904,8 +1068,8 @@ class ConnectionProfileTests : public QObject {
         QMenu emptySource, emptyQueue;
         window.directoryActions(emptySource, window.left);
         window.queueActions(emptyQueue);
-        QVERIFY(!emptySource.findChild<QAction *>("contextQueue")->isEnabled());
-        QVERIFY(!emptySource.findChild<QAction *>("contextDequeueSource")->isEnabled());
+        QVERIFY(!emptySource.findChild<QAction *>("contextQueue"));
+        QVERIFY(!emptySource.findChild<QAction *>("contextDequeueSource"));
         QVERIFY(!emptyQueue.findChild<QAction *>("contextDequeue")->isEnabled());
         queueFixture(window);
         window.queue->topLevelItem(0)->setSelected(true);
@@ -940,8 +1104,7 @@ class ConnectionProfileTests : public QObject {
         window.directoryActions(single, window.left);
         auto dequeue = single.findChild<QAction *>("contextDequeueSource");
         QVERIFY(dequeue->isEnabled());
-        single.findChild<QAction *>("contextCopyPaths")->trigger();
-        QCOMPARE(QApplication::clipboard()->text(), QString("/folder/sub/b.txt"));
+        QVERIFY(!single.findChild<QAction *>("contextCopyPaths"));
         dequeue->trigger();
         QCOMPARE(window.jobs.size(), 2);
         QCOMPARE(window.jobs[0].toObject()["files"].toArray().size(), 2);

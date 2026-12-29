@@ -9,6 +9,8 @@ through your desktop.
 - **File list diff** highlights file and folder names that appear in only one pane.
 - **Session manager** saves and reopens both connections and their folders
   as a named session.
+- **File management** lets you create folders, rename items and confirm
+  permanent deletions on local and remote systems.
 - **Two-way queue** lets you add files and folders from either pane to the
   same transfer queue.
 - **Direct server-to-server transfers** keep running after you close LinFXP.

@@ -575,10 +575,17 @@ QPushButton[variant="subtle"]:hover {
     background-color: %8;
     border-color: %9;
 }
-QPushButton[variant="danger"]:hover {
+QPushButton#confirmDeleteButton, QPushButton[variant="danger"]:hover {
     background-color: %15;
     border-color: %16;
     color: %16;
+}
+QPushButton#confirmDeleteButton:hover {
+    background-color: %16;
+    color: %12;
+}
+QLabel#deleteQuestion {
+    font-weight: 600;
 }
 QToolButton {
     background-color: %6;
@@ -608,6 +615,11 @@ QLineEdit, QComboBox, QSpinBox {
     min-height: 20px;
     selection-background-color: %11;
     selection-color: %12;
+}
+QTreeWidget QLineEdit {
+    padding: 0px 2px;
+    min-height: 0px;
+    border-radius: 3px;
 }
 QComboBox {
     padding-right: 28px;

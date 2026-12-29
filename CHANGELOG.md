@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add folder creation, inline rename and confirmed permanent deletion for
+  local and SFTP listings. Simplify the file menus and add Invert selection.
 - Add **Show folders before files** in Settings for both file panes.
 - Preview themes live in Settings, including eight new colour schemes inspired
   by DeskMD. Transfer status badges, progress bars and icons follow the theme.

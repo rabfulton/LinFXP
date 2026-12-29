@@ -9,14 +9,71 @@
 #include <QJsonDocument>
 #include <QSet>
 #include <QUuid>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
 #include <libsecret/secret.h>
+#include <memory>
 #include <stdexcept>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace {
 [[noreturn]] void fail(const QString &s) {
     throw std::runtime_error(s.toStdString());
 }
+
+QString childPath(const QString &directory, const QString &name) {
+    // Never interpret a name from a listing or an editor as a path.
+    if (!directory.startsWith('/') || name.isEmpty() || name == "." || name == ".." ||
+        name.contains('/') || name.contains(QChar::Null) ||
+        name.contains(QChar::ReplacementCharacter))
+        fail("Choose a single file or folder name without a slash.");
+    return remoteJoin(directory, name);
+}
+
+[[noreturn]] void localError(const QString &path) {
+    const auto reason = QString::fromLocal8Bit(std::strerror(errno));
+    fail(path + ": " + reason);
+}
+
+// Resolve children relative to an open directory. Never descend through a link,
+// even if a folder is replaced between listing it and opening it.
+void deleteLocalEntry(int parent, const QByteArray &name, const QString &path, bool folder) {
+    if (folder) {
+        int fd =
+            ::openat(parent, name.constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0)
+            localError(path);
+        std::unique_ptr<DIR, int (*)(DIR *)> dir(::fdopendir(fd), ::closedir);
+        if (!dir) {
+            ::close(fd);
+            localError(path);
+        }
+        for (;;) {
+            errno = 0;
+            auto entry = ::readdir(dir.get());
+            if (!entry) {
+                if (errno)
+                    localError(path);
+                break;
+            }
+            const QByteArray child(entry->d_name);
+            if (child == "." || child == "..")
+                continue;
+            const auto fullPath = remoteJoin(path, QFile::decodeName(child));
+            struct stat st{};
+            if (::fstatat(fd, child.constData(), &st, AT_SYMLINK_NOFOLLOW))
+                localError(fullPath);
+            deleteLocalEntry(fd, child, fullPath, S_ISDIR(st.st_mode));
+        }
+    }
+    if (::unlinkat(parent, name.constData(), folder ? AT_REMOVEDIR : 0))
+        localError(path);
+}
+
 const SecretSchema schema = {
     "org.linfxp.Connection",
     SECRET_SCHEMA_NONE,
@@ -231,6 +288,65 @@ QVector<Entry> Connection::list(const QString &path) {
     });
     return result;
 }
+void Connection::createFolder(const QString &directory, const QString &name) {
+    const auto path = childPath(directory, name);
+    if (local) {
+        if (::mkdir(QFile::encodeName(path).constData(), 0777))
+            localError(path);
+    } else if (sftp_mkdir(sftp, path.toUtf8().constData(), 0777) != SSH_OK)
+        fail("Cannot create folder " + path + ": " + ssh_get_error(ssh));
+}
+
+void Connection::renameEntry(const QString &directory, const QString &name,
+                             const QString &replacement) {
+    const auto source = childPath(directory, name);
+    const auto target = childPath(directory, replacement);
+    if (local) {
+        if (::renameat2(AT_FDCWD, QFile::encodeName(source).constData(), AT_FDCWD,
+                        QFile::encodeName(target).constData(), RENAME_NOREPLACE))
+            localError(target);
+        return;
+    }
+    if (auto existing = sftp_lstat(sftp, target.toUtf8().constData())) {
+        sftp_attributes_free(existing);
+        fail("Already exists: " + target);
+    }
+    if (sftp_get_error(sftp) != SSH_FX_NO_SUCH_FILE ||
+        sftp_rename(sftp, source.toUtf8().constData(), target.toUtf8().constData()) != SSH_OK)
+        fail("Cannot rename " + source + ": " + ssh_get_error(ssh));
+}
+
+void Connection::deleteRemoteEntry(const QString &directory, const Entry &entry) {
+    const auto path = childPath(directory, entry.name);
+    const auto encoded = path.toUtf8();
+    if (entry.type == SSH_FILEXFER_TYPE_DIRECTORY) {
+        auto attr = sftp_lstat(sftp, encoded.constData());
+        if (!attr)
+            fail("Cannot inspect folder " + path + ": " + ssh_get_error(ssh));
+        const bool folder = attr->type == SSH_FILEXFER_TYPE_DIRECTORY;
+        sftp_attributes_free(attr);
+        if (!folder || canonical(path) != path)
+            fail("Folder changed since it was listed: " + path);
+        const auto children = list(path);
+        for (const auto &child : children)
+            deleteRemoteEntry(path, child);
+        if (sftp_rmdir(sftp, encoded.constData()) != SSH_OK)
+            fail("Cannot remove folder " + path + ": " + ssh_get_error(ssh));
+    } else if (sftp_unlink(sftp, encoded.constData()) != SSH_OK)
+        fail("Cannot delete " + path + ": " + ssh_get_error(ssh));
+}
+
+void Connection::deleteEntries(const QString &directory, const QVector<Entry> &entries) {
+    for (const auto &entry : entries) {
+        if (local) {
+            const auto path = childPath(directory, entry.name);
+            deleteLocalEntry(AT_FDCWD, QFile::encodeName(path), path,
+                             entry.type == SSH_FILEXFER_TYPE_DIRECTORY);
+        } else
+            deleteRemoteEntry(directory, entry);
+    }
+}
+
 QString Connection::knownHost() {
     if (local)
         return {};

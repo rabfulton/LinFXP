@@ -161,8 +161,29 @@ class Filesystem(paramiko.SFTPServerInterface):
 
     def rename(self, old, new):
         try:
+            if self.local(old).is_dir():
+                if self.local(new).exists():
+                    return paramiko.SFTP_FAILURE
+                self.local(old).rename(self.local(new))
+                return paramiko.SFTP_OK
             os.link(self.local(old), self.local(new))
             self.local(old).unlink()
+            return paramiko.SFTP_OK
+        except OSError as e:
+            return paramiko.SFTPServer.convert_errno(e.errno)
+
+    def remove(self, path):
+        try:
+            parent = self.local(str(Path(path).parent))
+            (parent / Path(path).name).unlink()
+            return paramiko.SFTP_OK
+        except OSError as e:
+            return paramiko.SFTPServer.convert_errno(e.errno)
+
+    def rmdir(self, path):
+        try:
+            parent = self.local(str(Path(path).parent))
+            (parent / Path(path).name).rmdir()
             return paramiko.SFTP_OK
         except OSError as e:
             return paramiko.SFTPServer.convert_errno(e.errno)
@@ -637,16 +658,23 @@ class Transfers(unittest.TestCase):
             self.skipTest('Build Qt test executable to enable refresh integration')
         self.file('autorefresh-proof.bin', b'refresh listing')
         self.file('.hidden-test', b'hidden file')
+        managed = self.source_root / 'manage-test'
+        (managed / 'folder').mkdir(parents=True)
+        (managed / 'sample.txt').write_text('sample')
+        (managed / 'folder/.hidden').write_text('hidden')
+        (managed / 'folder/link').symlink_to(self.source_root / 'autorefresh-proof.bin')
         home = self.case / 'refresh-home'
         (home / '.ssh').mkdir(parents=True)
         (home / '.ssh/known_hosts').write_text(self.source['known_host'])
         result = subprocess.run([str(binary), 'destinationAutoRefreshLoadsLocalSftp',
-                                 'reopenedSftpSessionCanDownloadFromRight'],
+                                 'reopenedSftpSessionCanDownloadFromRight', 'sftpFileOperations'],
                                 text=True, capture_output=True,
                                 env=dict(os.environ, HOME=str(home), LINFXP_TEST_PORT=str(self.port),
                                          QT_QPA_PLATFORM='offscreen', QT_QPA_PLATFORMTHEME='none', QT_STYLE_OVERRIDE='Fusion'), timeout=15)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn('SKIP', result.stdout)
+        self.assertEqual(list(managed.iterdir()), [])
+        self.assertEqual((self.source_root / 'autorefresh-proof.bin').read_bytes(), b'refresh listing')
 
     def test_dead_worker_detected_after_restart(self):
         job = self.job([])

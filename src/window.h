@@ -87,12 +87,19 @@ class Window : public QMainWindow {
     Profile selectedProfile(const Pane &p);
     Profile credentials(Profile p);
     Trust trust();
-    void browse(Pane &p, const QString &path = {});
+    struct DirectoryChange {
+        QString label, selectName;
+        std::function<void(Connection &, const QString &)> apply;
+    };
+    void browse(Pane &p, const QString &path = {}, const DirectoryChange &change = {});
     void displayDirectory(Pane &p, const QVector<Entry> &entries);
     void compareDirectories();
     void clearDirectoryComparison();
     void renderDirectory(Pane &p);
-    void directoryActions(QMenu &menu, Pane &pane);
+    void directoryActions(QMenu &menu, Pane &pane, bool onItem = true);
+    void newFolder(Pane &pane);
+    void startRename(Pane &pane);
+    void deleteSelection(Pane &pane);
     void queueActions(QMenu &menu);
     QList<QTreeWidgetItem *> queuedSourceItems(const Pane &source) const;
     void dequeueSourceSelection(Pane &source);

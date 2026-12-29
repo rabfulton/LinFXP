@@ -19,6 +19,7 @@
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QInputDialog>
 #include <QJsonDocument>
 #include <QListWidget>
 #include <QMessageBox>
@@ -28,6 +29,7 @@
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
+#include <QShortcut>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QSplitter>
@@ -183,12 +185,36 @@ class FilenameDelegate : public QStyledItemDelegate {
     std::function<bool()> middleEllipsis;
 
   public:
+    std::function<void(const QString &, const QString &)> rename;
+
     FilenameDelegate(std::function<bool()> enabled, QObject *parent)
         : QStyledItemDelegate(parent), middleEllipsis(std::move(enabled)) {}
 
     void initStyleOption(QStyleOptionViewItem *option, const QModelIndex &index) const override {
         QStyledItemDelegate::initStyleOption(option, index);
         option->textElideMode = middleEllipsis() ? Qt::ElideMiddle : Qt::ElideRight;
+    }
+
+    QWidget *createEditor(QWidget *parent, const QStyleOptionViewItem &,
+                          const QModelIndex &index) const override {
+        if (!rename)
+            return nullptr;
+        auto field = new QLineEdit(parent);
+        const auto name = index.data().toString();
+        const int dot = name.lastIndexOf('.');
+        // The view selects the entire name when it gives the editor focus.
+        if (!index.data(Qt::UserRole + 1).toBool() && dot > 0)
+            QTimer::singleShot(0, field, [field, dot] { field->setSelection(0, dot); });
+        // Only Enter confirms an edit. Focus loss or closing the pane cancels it.
+        connect(field, &QLineEdit::returnPressed, this, [this, field, name] {
+            if (field->text() != name)
+                rename(name, field->text());
+        });
+        return field;
+    }
+
+    void setModelData(QWidget *, QAbstractItemModel *, const QModelIndex &) const override {
+        // Only the refreshed directory listing should change the displayed name.
     }
 
     QSize sizeHint(const QStyleOptionViewItem &option, const QModelIndex &index) const override {
@@ -239,6 +265,14 @@ void selectContextItem(QTreeWidget *tree, const QPoint &point) {
         tree->clearSelection();
     tree->setCurrentItem(item, 0, QItemSelectionModel::NoUpdate);
     item->setSelected(true);
+}
+
+void invertSelection(FileList *tree) {
+    auto model = tree->model();
+    if (model->rowCount())
+        tree->selectionModel()->select(
+            QItemSelection(model->index(0, 0), model->index(model->rowCount() - 1, 0)),
+            QItemSelectionModel::Toggle | QItemSelectionModel::Rows);
 }
 } // namespace
 Window::Window() {
@@ -367,9 +401,8 @@ Window::Window() {
     qlayout->addLayout(actions);
 
     queue = new FileList({"Transfer", "From → To", "Status", "Progress", "Size", "Method"});
-    for (auto tree : {left.tree, right.tree, queue})
-        tree->setItemDelegateForColumn(
-            0, new FilenameDelegate([this] { return middleEllipsis; }, tree));
+    queue->setItemDelegateForColumn(0,
+                                    new FilenameDelegate([this] { return middleEllipsis; }, queue));
     queue->headerItem()->setTextAlignment(4, Qt::AlignRight | Qt::AlignVCenter);
     queue->setItemDelegateForColumn(2, new QueueStatusDelegate(appearance, queue));
     queue->setItemDelegateForColumn(3, new QueueProgressDelegate(appearance, queue));
@@ -461,12 +494,22 @@ QWidget *Window::makePane(Pane &p) {
     layout->addLayout(pathrow);
 
     p.tree = new FileList({"Name", "Size", "Modified"}, true);
+    p.tree->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    auto filenames = new FilenameDelegate([this] { return middleEllipsis; }, p.tree);
+    filenames->rename = [this, &p](const QString &oldName, const QString &newName) {
+        if (p.ready())
+            browse(p, p.loadedPath,
+                   {"Renaming…", newName, [oldName, newName](Connection &c, const QString &path) {
+                        c.renameEntry(path, oldName, newName);
+                    }});
+    };
+    p.tree->setItemDelegateForColumn(0, filenames);
     p.tree->setIconSize(QSize(16, 16));
     p.tree->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(p.tree, &QWidget::customContextMenuRequested, this, [this, &p](const QPoint &point) {
         selectContextItem(p.tree, point);
         QMenu menu(this);
-        directoryActions(menu, p);
+        directoryActions(menu, p, p.tree->itemAt(point) != nullptr);
         menu.exec(p.tree->viewport()->mapToGlobal(point));
     });
     p.tree->setSortingEnabled(true);
@@ -481,12 +524,31 @@ QWidget *Window::makePane(Pane &p) {
     layout->addWidget(p.info);
 
     connect(p.path, &QLineEdit::returnPressed, this, [this, &p] { browse(p); });
-    connect(p.tree, &QTreeWidget::itemDoubleClicked, this, [this, &p](QTreeWidgetItem *item, int) {
+    auto openFolder = [this, &p](QTreeWidgetItem *item) {
+        if (!item || !p.ready())
+            return;
         int index = item->data(0, Qt::UserRole).toInt();
         if (index >= 0 && index < p.entries.size() &&
             p.entries[index].type == SSH_FILEXFER_TYPE_DIRECTORY)
             browse(p, remoteJoin(p.loadedPath, p.entries[index].name));
+    };
+    connect(p.tree, &QTreeWidget::itemDoubleClicked, this, openFolder);
+    auto shortcut = [this, &p](QKeySequence key, auto action) {
+        auto binding = new QShortcut(key, p.tree);
+        binding->setContext(Qt::WidgetShortcut);
+        binding->setAutoRepeat(false);
+        connect(binding, &QShortcut::activated, this, action);
+    };
+    shortcut(Qt::CTRL | Qt::SHIFT | Qt::Key_N, [this, &p] { newFolder(p); });
+    shortcut(Qt::Key_F2, [this, &p] { startRename(p); });
+    shortcut(Qt::Key_Delete, [this, &p] { deleteSelection(p); });
+    shortcut(Qt::CTRL | Qt::Key_I, [&p] { invertSelection(p.tree); });
+    shortcut(Qt::Key_F5, [this, &p] {
+        if (p.refreshButton->isEnabled())
+            browse(p);
     });
+    for (auto key : {Qt::Key_Return, Qt::Key_Enter})
+        shortcut(key, [openFolder, &p] { openFolder(p.tree->currentItem()); });
     connect(p.profile, &QComboBox::currentIndexChanged, this, [this, &p] {
         if (p.profile->currentData() == "__manage__") {
             {
@@ -1099,7 +1161,7 @@ void Window::task(const QString &label, std::function<QJsonObject()> work,
         }
     }));
 }
-void Window::browse(Pane &p, const QString &requested) {
+void Window::browse(Pane &p, const QString &requested, const DirectoryChange &change) {
     if (p.busy)
         return;
     try {
@@ -1109,13 +1171,21 @@ void Window::browse(Pane &p, const QString &requested) {
         clearDirectoryComparison();
         p.busy = true;
         sessionsButton->setEnabled(false);
-        p.info->setText(profile.local ? "Reading folder…" : "Connecting and reading directory…");
+        p.info->setText(change.apply    ? change.label
+                        : profile.local ? "Reading folder…"
+                                        : "Connecting and reading directory…");
         int generation = p.generation;
         task(
-            "Reading " + profile.name + "…",
-            [profile, path, verify] {
+            change.apply ? change.label : "Reading " + profile.name + "…",
+            [profile, path, verify, change] {
                 Connection connection(profile, verify);
                 QString canonical = connection.canonical(path.isEmpty() ? "." : path);
+                if (change.apply) {
+                    if (canonical != path)
+                        throw std::runtime_error(
+                            "The folder has changed. Refresh before trying again.");
+                    change.apply(connection, canonical);
+                }
                 QJsonArray entries;
                 for (const Entry &entry : connection.list(canonical))
                     entries.append(QJsonObject{{"name", entry.name},
@@ -1124,9 +1194,16 @@ void Window::browse(Pane &p, const QString &requested) {
                                                {"type", entry.type}});
                 return QJsonObject{{"path", canonical}, {"entries", entries}};
             },
-            [this, &p, profile, generation](const QJsonObject &result, const QString &error) {
+            [this, &p, profile, generation, change](const QJsonObject &result,
+                                                    const QString &error) {
                 p.busy = false;
                 sessionsButton->setEnabled(!left.busy && !right.busy);
+                if (change.apply) {
+                    auto &other = otherPane(p);
+                    if (other.ready() && other.loadedProfile == profile.id &&
+                        other.loadedPath == p.loadedPath)
+                        browse(other);
+                }
                 if (generation != p.generation) {
                     if (p.profile->currentData() == "__local__")
                         browse(p);
@@ -1135,6 +1212,15 @@ void Window::browse(Pane &p, const QString &requested) {
                 }
                 if (!error.isEmpty()) {
                     p.info->setText(error);
+                    if (change.apply) {
+                        // A multi-item deletion may already have removed some entries.
+                        if (p.ready())
+                            browse(p);
+                        QMessageBox warning(QMessageBox::Warning, "File operation failed", error,
+                                            QMessageBox::Ok, this);
+                        warning.setTextFormat(Qt::PlainText);
+                        warning.exec();
+                    }
                     refreshDestinationIfReady();
                     return;
                 }
@@ -1149,6 +1235,13 @@ void Window::browse(Pane &p, const QString &requested) {
                     entries.append(entry);
                 }
                 displayDirectory(p, entries);
+                if (!change.selectName.isEmpty()) {
+                    const auto matches = p.tree->findItems(change.selectName, Qt::MatchExactly);
+                    if (!matches.isEmpty()) {
+                        p.tree->setCurrentItem(matches.first());
+                        p.tree->scrollToItem(matches.first());
+                    }
+                }
                 if (profile.local)
                     save();
                 refreshDestinationIfReady();
@@ -1178,6 +1271,8 @@ void Window::renderDirectory(Pane &p) {
             continue;
         auto item =
             new DirectoryItem(p.tree, entry.type == SSH_FILEXFER_TYPE_DIRECTORY, foldersFirst);
+        item->setFlags(item->flags() | Qt::ItemIsEditable);
+        item->setData(0, Qt::UserRole + 1, entry.type == SSH_FILEXFER_TYPE_DIRECTORY);
         item->setSelected(selected.contains(index));
         item->setText(0, entry.name);
         item->setText(1, entry.type == SSH_FILEXFER_TYPE_DIRECTORY ? "Folder" : bytes(entry.size));
@@ -1257,32 +1352,133 @@ void Window::compareDirectories() {
             .arg(leftOnly)
             .arg(rightOnly));
 }
-void Window::directoryActions(QMenu &menu, Pane &pane) {
-    bool selected = !pane.tree->selectedItems().isEmpty();
-    bool ready = pane.ready();
-    auto enqueue = menu.addAction("Queue selected", this, [this, &pane] { addToQueue(pane); });
-    enqueue->setObjectName("contextQueue");
-    enqueue->setEnabled(selected && ready && otherPane(pane).ready());
-    auto dequeue =
-        menu.addAction("Dequeue selected", this, [this, &pane] { dequeueSourceSelection(pane); });
-    dequeue->setObjectName("contextDequeueSource");
-    dequeue->setEnabled(ready && !queuedSourceItems(pane).isEmpty());
-    dequeue->setToolTip("Remove matching entries from all destination batches. "
-                        "Transferred files are never deleted.");
+void Window::newFolder(Pane &pane) {
+    if (!pane.ready())
+        return;
+    const auto generation = pane.generation;
+    const auto path = pane.loadedPath;
+    bool accepted = false;
+    const auto name =
+        QInputDialog::getText(this, "New folder", "Folder name", QLineEdit::Normal, {}, &accepted);
+    if (!accepted || !pane.ready() || generation != pane.generation || path != pane.loadedPath)
+        return;
+    browse(pane, path, {"Creating folder…", name, [name](Connection &c, const QString &directory) {
+                            c.createFolder(directory, name);
+                        }});
+}
+
+void Window::startRename(Pane &pane) {
+    const auto selected = pane.tree->selectedItems();
+    if (!pane.ready() || selected.size() != 1)
+        return;
+    pane.tree->setCurrentItem(selected.first(), 0);
+    pane.tree->editItem(selected.first(), 0);
+}
+
+void Window::deleteSelection(Pane &pane) {
+    if (!pane.ready())
+        return;
+    const auto generation = pane.generation;
+    const auto path = pane.loadedPath;
+    QVector<Entry> entries;
+    bool hasFolders = false;
+    for (auto item : pane.tree->selectedItems()) {
+        const auto &entry = pane.entries.at(item->data(0, Qt::UserRole).toInt());
+        entries.append(entry);
+        hasFolders |= entry.type == SSH_FILEXFER_TYPE_DIRECTORY;
+    }
+    if (entries.isEmpty())
+        return;
+
+    QDialog dialog(this);
+    dialog.setAttribute(Qt::WA_WindowPropagation);
+    dialog.setObjectName("confirmDelete");
+    dialog.setWindowTitle("Confirm deletion");
+    dialog.setMinimumWidth(420);
+    auto layout = new QVBoxLayout(&dialog);
+    layout->setContentsMargins(18, 18, 18, 16);
+    layout->setSpacing(12);
+    auto question = new QLabel(
+        entries.size() == 1 ? "Permanently delete this item?"
+                            : QString("Permanently delete these %1 items?").arg(entries.size()));
+    question->setObjectName("deleteQuestion");
+    layout->addWidget(question);
+    auto location = new QLabel;
+    location->setTextFormat(Qt::PlainText);
+    location->setWordWrap(true);
+    location->setText(pane.profile->currentText() + "\n" + path);
+    layout->addWidget(location);
+    auto items = new QListWidget;
+    items->setSelectionMode(QAbstractItemView::NoSelection);
+    items->setMaximumHeight(
+        qMin(200, int(entries.size()) * (items->fontMetrics().height() + 12) + 4));
+    for (const auto &entry : entries) {
+        auto item =
+            new QListWidgetItem(Theme::entryIcon(entry.type, appearance), entry.name, items);
+        item->setToolTip(entry.name.toHtmlEscaped());
+    }
+    layout->addWidget(items);
+    auto warning = new QLabel(
+        hasFolders
+            ? "All folder contents, including hidden files, will be deleted. This cannot be undone."
+            : "This cannot be undone.");
+    warning->setWordWrap(true);
+    layout->addWidget(warning);
+    auto buttons = new QDialogButtonBox(QDialogButtonBox::Cancel);
+    layout->addWidget(buttons);
+    auto remove = buttons->addButton("Delete", QDialogButtonBox::DestructiveRole);
+    remove->setObjectName("confirmDeleteButton");
+    remove->setProperty("variant", "danger");
+    remove->setAutoDefault(false);
+    auto cancel = buttons->button(QDialogButtonBox::Cancel);
+    cancel->setDefault(true);
+    cancel->setFocus();
+    connect(remove, &QPushButton::clicked, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    if (dialog.exec() != QDialog::Accepted || !pane.ready() || generation != pane.generation ||
+        path != pane.loadedPath)
+        return;
+    browse(pane, path, {"Deleting…", {}, [entries](Connection &c, const QString &directory) {
+                            c.deleteEntries(directory, entries);
+                        }});
+}
+
+void Window::directoryActions(QMenu &menu, Pane &pane, bool onItem) {
+    const int selected = onItem ? pane.tree->selectedItems().size() : 0;
+    const bool ready = pane.ready();
+    if (selected) {
+        auto enqueue = menu.addAction("Queue selected", this, [this, &pane] { addToQueue(pane); });
+        enqueue->setObjectName("contextQueue");
+        enqueue->setEnabled(ready && otherPane(pane).ready());
+        if (!queuedSourceItems(pane).isEmpty()) {
+            auto dequeue = menu.addAction("Dequeue selected", this,
+                                          [this, &pane] { dequeueSourceSelection(pane); });
+            dequeue->setObjectName("contextDequeueSource");
+            dequeue->setToolTip("Remove matching entries from the queue without deleting files.");
+        }
+        menu.addSeparator();
+    }
+    auto create = menu.addAction("New folder…", this, [this, &pane] { newFolder(pane); });
+    create->setShortcut(Qt::CTRL | Qt::SHIFT | Qt::Key_N);
+    create->setEnabled(ready);
+    if (selected == 1) {
+        auto rename = menu.addAction("Rename", this, [this, &pane] { startRename(pane); });
+        rename->setShortcut(Qt::Key_F2);
+        rename->setEnabled(ready);
+    }
+    if (selected) {
+        auto remove = menu.addAction("Delete…", this, [this, &pane] { deleteSelection(pane); });
+        remove->setShortcut(Qt::Key_Delete);
+        remove->setEnabled(ready);
+    }
     menu.addSeparator();
-    auto item = pane.tree->currentItem();
-    int index = item ? item->data(0, Qt::UserRole).toInt() : -1;
-    auto open = menu.addAction("Open folder", this, [this, &pane] {
-        auto current = pane.tree->currentItem();
-        int index = current ? current->data(0, Qt::UserRole).toInt() : -1;
-        if (!pane.busy && index >= 0 && index < pane.entries.size() &&
-            pane.entries[index].type == SSH_FILEXFER_TYPE_DIRECTORY)
-            browse(pane, remoteJoin(pane.loadedPath, pane.entries[index].name));
-    });
-    open->setEnabled(ready && selected && index >= 0 && index < pane.entries.size() &&
-                     pane.entries[index].type == SSH_FILEXFER_TYPE_DIRECTORY);
-    menu.addAction("Refresh", this, [this, &pane] { browse(pane); })
-        ->setEnabled(!pane.busy && !pane.profile->currentData().toString().isEmpty());
+    auto select = menu.addAction("Select all", pane.tree, &QTreeWidget::selectAll);
+    select->setShortcut(QKeySequence::SelectAll);
+    select->setEnabled(pane.tree->topLevelItemCount() > 0);
+    auto invert = menu.addAction("Invert selection", this, [&pane] { invertSelection(pane.tree); });
+    invert->setShortcut(Qt::CTRL | Qt::Key_I);
+    invert->setEnabled(pane.tree->topLevelItemCount() > 0);
+    menu.addSeparator();
     auto hidden = menu.addAction("Show hidden files");
     hidden->setObjectName("contextShowHidden");
     hidden->setCheckable(true);
@@ -1292,21 +1488,6 @@ void Window::directoryActions(QMenu &menu, Pane &pane) {
         renderDirectory(pane);
         save();
     });
-    menu.addAction("Compare listings", this, [this] { compareDirectories(); })
-        ->setEnabled(!left.busy && !right.busy && !left.loadedPath.isEmpty() &&
-                     !right.loadedPath.isEmpty());
-    menu.addSeparator();
-    auto copy = menu.addAction("Copy full path(s)", this, [&pane] {
-        QStringList paths;
-        for (auto item : pane.tree->selectedItems())
-            paths.append(remoteJoin(pane.loadedPath, item->text(0)));
-        if (!paths.isEmpty())
-            QApplication::clipboard()->setText(paths.join('\n'));
-    });
-    copy->setObjectName("contextCopyPaths");
-    copy->setEnabled(selected && ready);
-    menu.addAction("Select all", pane.tree, &QTreeWidget::selectAll)
-        ->setEnabled(pane.tree->topLevelItemCount() > 0);
 }
 QList<QTreeWidgetItem *> Window::queuedSourceItems(const Pane &source) const {
     QList<QTreeWidgetItem *> result;
