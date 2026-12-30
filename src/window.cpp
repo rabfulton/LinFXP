@@ -808,6 +808,7 @@ void Window::manageConnections(Pane &origin) {
     layout->addWidget(notice);
     auto list = new QListWidget;
     list->setObjectName("savedConnections");
+    list->setUniformItemSizes(true);
     layout->addWidget(list);
     auto actions = new QHBoxLayout;
     auto reload = [this, list](const QString &selected) {
@@ -860,6 +861,8 @@ void Window::manageConnections(Pane &origin) {
     auto controls = new QDialogButtonBox(QDialogButtonBox::Close);
     connect(controls, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     layout->addWidget(controls);
+    // Apply the theme's item padding before the initial selection lays out the rows.
+    list->ensurePolished();
     reload(origin.profile->currentData().toString());
     update();
     dialog.exec();

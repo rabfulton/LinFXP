@@ -415,6 +415,36 @@ class ConnectionProfileTests : public QObject {
         window.left.profile->setCurrentIndex(window.left.profile->findData("__manage__"));
     }
 
+    void savedConnectionRowsKeepTheirSpacingAfterCancel() {
+        Window window;
+        window.timer.stop();
+        enterProfile(window, window.left, false, "VPS", "vps.example.net");
+        enterProfile(window, window.right, false, "Cabin", "cabin.example.net");
+        QTimer::singleShot(0, &window, [&] {
+            auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            Q_ASSERT(dialog);
+            auto close = qScopeGuard([dialog] { dialog->reject(); });
+            auto list = dialog->findChild<QListWidget *>("savedConnections");
+            auto create = dialog->findChild<QPushButton *>("newConnection");
+            QVERIFY(list && create);
+            QCOMPARE(list->count(), 2);
+            QCOMPARE(list->currentRow(), 0);
+            const auto first = list->visualItemRect(list->item(0));
+            const auto second = list->visualItemRect(list->item(1));
+            QCOMPARE(first.height(), list->sizeHintForRow(0));
+            QVERIFY(second.top() > first.bottom());
+            QTimer::singleShot(0, &window, [] {
+                auto editor = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                Q_ASSERT(editor);
+                editor->reject();
+            });
+            create->click();
+            QCOMPARE(list->visualItemRect(list->item(0)), first);
+            QCOMPARE(list->visualItemRect(list->item(1)), second);
+        });
+        window.manageConnections(window.left);
+    }
+
     void editingSharedSavedConnectionUpdatesBothPanes() {
         Window window;
         window.timer.stop();
