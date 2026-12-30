@@ -6,6 +6,7 @@ through your desktop.
 
 ## Features
 
+- **Direct server-to-server transfers** keep running after you close LinFXP.
 - **File list diff** highlights file and folder names that appear in only one pane.
 - **Session manager** saves and reopens both connections and their folders
   as a named session.
@@ -13,14 +14,11 @@ through your desktop.
   permanent deletions on local and remote systems.
 - **Two-way queue** lets you add files and folders from either pane to the
   same transfer queue.
-- **Direct server-to-server transfers** keep running after you close LinFXP.
 - **Local transfers** include SFTP uploads and downloads as well as copies
   between local folders.
 - **Transfer controls** let you track individual files, remove queued items
   and resume interrupted transfers.
-- **Saved connections** can use your desktop keyring to store credentials.
-  Choose **Test** in the connection editor to check SSH login and SFTP access
-  before saving. LinFXP disconnects immediately and shows the result.
+- **Saved connections** use your desktop keyring to store credentials.
 
 ![LinFXP file list diff with Design and highlights.mp4 on the left, Documents and notes.txt on the right, and the transfer queue below](screenshots/Screenshot.png)
 
