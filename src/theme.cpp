@@ -518,10 +518,6 @@ QLabel#appTitle {
     font-size: 18pt;
     font-weight: 700;
 }
-QLabel#appSubtitle {
-    color: %5;
-    font-size: 9.5pt;
-}
 QLabel#sectionTitle {
     color: %5;
     font-size: 8.5pt;

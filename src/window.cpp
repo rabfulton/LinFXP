@@ -312,16 +312,9 @@ Window::Window() {
     logoLabel->setFixedSize(32, 32);
     heading->addWidget(logoLabel);
 
-    auto titleBlock = new QVBoxLayout;
-    titleBlock->setContentsMargins(0, 0, 0, 0);
-    titleBlock->setSpacing(1);
     auto title = new QLabel("LinFXP");
     title->setObjectName("appTitle");
-    auto subtitle = new QLabel("Direct server-to-server and local SFTP transfers");
-    subtitle->setObjectName("appSubtitle");
-    titleBlock->addWidget(title);
-    titleBlock->addWidget(subtitle);
-    heading->addLayout(titleBlock);
+    heading->addWidget(title);
     heading->addStretch();
 
     compareButton = button("Compare", heading, [this] { compareDirectories(); });
