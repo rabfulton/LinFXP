@@ -86,7 +86,7 @@ class Window : public QMainWindow {
     void profileChanged(Pane &p);
     Profile selectedProfile(const Pane &p);
     Profile credentials(Profile p);
-    Trust trust();
+    Trust trust(QWidget *parent = nullptr);
     struct DirectoryChange {
         QString label, selectName;
         std::function<void(Connection &, const QString &)> apply;

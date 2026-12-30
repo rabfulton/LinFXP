@@ -25,6 +25,7 @@
 #include <QMessageBox>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPointer>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QSaveFile>
@@ -1018,7 +1019,9 @@ void Window::editProfile(const QString &id) {
     dialog.setWindowTitle(existing ? "Edit saved connection" : "New saved connection");
     dialog.setMinimumWidth(540);
     auto layout = new QVBoxLayout(&dialog);
-    auto form = new QFormLayout;
+    auto fields = new QWidget;
+    auto form = new QFormLayout(fields);
+    form->setContentsMargins(0, 0, 0, 0);
     auto name = new QLineEdit(p.name);
     name->setObjectName("connectionName");
     auto host = new QLineEdit(p.host);
@@ -1026,6 +1029,7 @@ void Window::editProfile(const QString &id) {
     auto user = new QLineEdit(p.user);
     user->setObjectName("connectionUser");
     auto port = new QSpinBox;
+    port->setObjectName("connectionPort");
     port->setRange(1, 65535);
     port->setValue(p.port);
     auto path = new QLineEdit(p.path);
@@ -1044,6 +1048,7 @@ void Window::editProfile(const QString &id) {
             key->setText(file);
     });
     auto secret = new QLineEdit(p.secret);
+    secret->setObjectName("connectionSecret");
     secret->setEchoMode(QLineEdit::Password);
     secret->setPlaceholderText("Password or private-key passphrase");
     auto remember = new QCheckBox("Remember secret in the desktop keyring");
@@ -1058,7 +1063,7 @@ void Window::editProfile(const QString &id) {
     form->addRow("Authentication", auth);
     form->addRow("Private key", keyrow);
     form->addRow("Secret", secret);
-    layout->addLayout(form);
+    layout->addWidget(fields);
     layout->addWidget(remember);
     auto explanation =
         new QLabel("Connection settings are saved locally. For direct downloads, the source secret "
@@ -1067,24 +1072,86 @@ void Window::editProfile(const QString &id) {
                    "can authenticate the destination connection.");
     explanation->setWordWrap(true);
     layout->addWidget(explanation);
+    auto result = new QLabel;
+    result->setObjectName("connectionTestResult");
+    result->setTextFormat(Qt::PlainText);
+    result->setWordWrap(true);
+    result->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    result->hide();
+    layout->addWidget(result);
+    for (auto field : {host, user, key, secret})
+        connect(field, &QLineEdit::textChanged, result, &QLabel::hide);
+    connect(port, &QSpinBox::valueChanged, result, &QLabel::hide);
+    connect(auth, &QComboBox::currentIndexChanged, result, &QLabel::hide);
+
     auto controls = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
-    layout->addWidget(controls);
+    auto actions = new QHBoxLayout;
+    auto test = new QPushButton("Test");
+    test->setObjectName("testConnection");
+    test->setAutoDefault(false);
+    test->setToolTip("Connect to SFTP and disconnect without saving the connection.");
+    actions->addWidget(test);
+    actions->addStretch();
+    actions->addWidget(controls);
+    layout->addLayout(actions);
     connect(controls, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    connect(controls, &QDialogButtonBox::accepted, &dialog, [&, this] {
-        if (name->text().trimmed().isEmpty() ||
-            !QRegularExpression("^[A-Za-z0-9_][A-Za-z0-9_.:-]*$")
-                 .match(host->text().trimmed())
-                 .hasMatch() ||
-            !QRegularExpression("^[A-Za-z0-9_][A-Za-z0-9_.@-]*$")
-                 .match(user->text().trimmed())
-                 .hasMatch()) {
+    auto details = [&] {
+        Profile draft;
+        draft.id = p.id;
+        draft.name = name->text().trimmed();
+        draft.host = host->text().trimmed();
+        draft.user = user->text().trimmed();
+        draft.port = port->value();
+        draft.path = path->text().isEmpty() ? "." : path->text();
+        draft.key = key->text();
+        draft.password = auth->currentIndex() == 0;
+        draft.secret = secret->text();
+        draft.remember = remember->isChecked() && !draft.secret.isEmpty();
+        return draft;
+    };
+    auto validServer = [](const Profile &draft) {
+        return QRegularExpression("^[A-Za-z0-9_][A-Za-z0-9_.:-]*$").match(draft.host).hasMatch() &&
+               QRegularExpression("^[A-Za-z0-9_][A-Za-z0-9_.@-]*$").match(draft.user).hasMatch();
+    };
+    auto saveButton = controls->button(QDialogButtonBox::Save);
+    connect(test, &QPushButton::clicked, &dialog, [&] {
+        const Profile draft = details();
+        result->show();
+        if (!validServer(draft)) {
+            result->setText("Enter a hostname or IP address and a username.");
+            return;
+        }
+        fields->setEnabled(false);
+        test->setEnabled(false);
+        saveButton->setEnabled(false);
+        result->setText("Testing connection…");
+        task(
+            "Testing connection…",
+            [draft, verify = trust(&dialog)] {
+                Connection connection(draft, verify);
+                return QJsonObject{};
+            },
+            [guard = QPointer(&dialog), fields, test, saveButton, result](const QJsonObject &,
+                                                                          const QString &error) {
+                if (!guard)
+                    return;
+                fields->setEnabled(true);
+                test->setEnabled(true);
+                saveButton->setEnabled(true);
+                result->setText(error.isEmpty() ? "SFTP connection successful. Disconnected."
+                                                : "Connection failed: " + error);
+            });
+    });
+    connect(controls, &QDialogButtonBox::accepted, &dialog, [&] {
+        const Profile draft = details();
+        if (draft.name.isEmpty() || !validServer(draft)) {
             QMessageBox::warning(&dialog, "Connection details",
                                  "Enter a name, hostname or IP address, and username.");
             return;
         }
         try {
-            if (remember->isChecked() && !secret->text().isEmpty())
-                saveSecret(p.id, secret->text());
+            if (draft.remember)
+                saveSecret(p.id, draft.secret);
             else if (p.remember)
                 saveSecret(p.id, {});
         } catch (const std::exception &e) {
@@ -1094,15 +1161,7 @@ void Window::editProfile(const QString &id) {
                     "\n\nYou can uncheck Remember to keep the secret only for this session.");
             return;
         }
-        p.name = name->text().trimmed();
-        p.host = host->text().trimmed();
-        p.user = user->text().trimmed();
-        p.port = port->value();
-        p.path = path->text().isEmpty() ? "." : path->text();
-        p.key = key->text();
-        p.password = auth->currentIndex() == 0;
-        p.secret = secret->text();
-        p.remember = remember->isChecked() && !p.secret.isEmpty();
+        p = draft;
         dialog.accept();
     });
     if (dialog.exec() != QDialog::Accepted)
@@ -1118,15 +1177,18 @@ void Window::editProfile(const QString &id) {
     refreshProfiles(nullptr, {}, replaced ? p.id : QString{});
     save();
 }
-Trust Window::trust() {
-    return [this](const QString &host, const QString &fingerprint) {
+Trust Window::trust(QWidget *parent) {
+    return [this, prompt = QPointer<QWidget>(parent ? parent : this)](const QString &host,
+                                                                      const QString &fingerprint) {
         bool accepted = false;
         QMetaObject::invokeMethod(
             this,
-            [&, this] {
+            [&] {
+                if (!prompt)
+                    return;
                 accepted =
                     QMessageBox::question(
-                        this, "Verify SSH host key",
+                        prompt, "Verify SSH host key",
                         "First connection to " + host + "\n\nSHA256 fingerprint:\n" + fingerprint +
                             "\n\nCompare this with the server's host key. Trust and save this key?",
                         QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes;

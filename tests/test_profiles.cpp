@@ -10,9 +10,11 @@
 #include <QInputDialog>
 #include <QJsonDocument>
 #include <QListWidget>
+#include <QMessageBox>
 #include <QPainter>
 #include <QPushButton>
 #include <QScopeGuard>
+#include <QSpinBox>
 #include <QStatusBar>
 #include <QTemporaryDir>
 #include <QTest>
@@ -1059,6 +1061,76 @@ class ConnectionProfileTests : public QObject {
         c.deleteEntries(root, {{"renamed", 0, 0, SSH_FILEXFER_TYPE_DIRECTORY}});
         QVERIFY(QDir(root + "/safe").exists());
         QVERIFY(!QDir(root + "/renamed").exists());
+    }
+
+    void testUnsavedConnection() {
+        if (!qEnvironmentVariableIsSet("LINFXP_TEST_CLOSED_PORT"))
+            QSKIP("This integration check is invoked by the localhost SSH test suite");
+        Window window;
+        window.timer.stop();
+        QTimer::singleShot(0, &window, [&] {
+            auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            Q_ASSERT(dialog);
+            auto close = qScopeGuard([dialog] { dialog->reject(); });
+            auto test = dialog->findChild<QPushButton *>("testConnection");
+            auto result = dialog->findChild<QLabel *>("connectionTestResult");
+            auto port = dialog->findChild<QSpinBox *>("connectionPort");
+            auto secret = dialog->findChild<QLineEdit *>("connectionSecret");
+            auto save = dialog->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Save);
+            QVERIFY(test && result && port && secret && save);
+            test->click();
+            QCOMPARE(window.tasks, 0);
+            QVERIFY(result->text().contains("hostname"));
+
+            dialog->findChild<QLineEdit *>("connectionHost")->setText("127.0.0.1");
+            dialog->findChild<QLineEdit *>("connectionUser")->setText("test");
+            port->setValue(qEnvironmentVariableIntValue("LINFXP_TEST_PORT"));
+            secret->setText("wrong-password");
+            bool verified = false;
+            QTimer verifyHost;
+            connect(&verifyHost, &QTimer::timeout, dialog, [&] {
+                auto prompt = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                if (!prompt)
+                    return;
+                verified = prompt->parentWidget() == dialog &&
+                           prompt->windowTitle() == "Verify SSH host key" &&
+                           prompt->text().contains("127.0.0.1:" + QString::number(port->value()));
+                if (verified)
+                    prompt->button(QMessageBox::Yes)->click();
+                else
+                    prompt->reject();
+            });
+            verifyHost.start(10);
+            test->click();
+            QVERIFY(!test->isEnabled() && !save->isEnabled());
+            QTRY_COMPARE(window.tasks, 0);
+            verifyHost.stop();
+            QVERIFY(verified);
+            QVERIFY(result->text().contains("Authentication failed"));
+            QVERIFY(!result->text().contains(secret->text()));
+            QVERIFY(test->isEnabled() && save->isEnabled());
+
+            secret->setText("test-secret");
+            QVERIFY(result->isHidden());
+            test->click();
+            QTRY_COMPARE(window.tasks, 0);
+            QVERIFY(result->isVisible());
+            QVERIFY(result->text().contains("successful"));
+            QVERIFY(window.profiles.isEmpty());
+
+            port->setValue(qEnvironmentVariableIntValue("LINFXP_TEST_CLOSED_PORT"));
+            QVERIFY(result->isHidden());
+            test->click();
+            QTRY_COMPARE(window.tasks, 0);
+            QVERIFY(result->text().startsWith("Connection failed: "));
+            QVERIFY(!result->text().contains("Authentication failed"));
+            // Closing the editor while a retry is running must be safe.
+            test->click();
+        });
+        window.editProfile();
+        QTRY_COMPARE(window.tasks, 0);
+        QVERIFY(window.profiles.isEmpty());
+        QVERIFY(!QFile::exists(window.configPath));
     }
 
     void sftpFileOperations() {

@@ -19,6 +19,8 @@ through your desktop.
 - **Transfer controls** let you track individual files, remove queued items
   and resume interrupted transfers.
 - **Saved connections** can use your desktop keyring to store credentials.
+  Choose **Test** in the connection editor to check SSH login and SFTP access
+  before saving. LinFXP disconnects immediately and shows the result.
 
 ![LinFXP file list diff with Design and highlights.mp4 on the left, Documents and notes.txt on the right, and the transfer queue below](screenshots/Screenshot.png)
 

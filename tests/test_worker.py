@@ -652,6 +652,26 @@ class Transfers(unittest.TestCase):
         self.assertEqual(json.loads((directory / 'skip.json').read_text()), ['0', '1', '2'])
         self.assertEqual(stat.S_IMODE((directory / 'skip.json').stat().st_mode), 0o600)
 
+    def test_unsaved_connection_dialog(self):
+        binary = BUILD / 'test_profiles'
+        if not binary.exists():
+            self.skipTest('Build Qt test executable to enable connection test integration')
+        home = self.case / 'connection-home'
+        home.mkdir()
+        start = len(self.connections)
+        with socket.socket() as closed:
+            closed.bind(('127.0.0.1', 0))
+            result = subprocess.run(
+                [str(binary), 'testUnsavedConnection'], text=True, capture_output=True, timeout=20,
+                env=dict(os.environ, HOME=str(home), LINFXP_TEST_PORT=str(self.port),
+                         LINFXP_TEST_CLOSED_PORT=str(closed.getsockname()[1]),
+                         QT_QPA_PLATFORM='offscreen', QT_QPA_PLATFORMTHEME='none',
+                         QT_STYLE_OVERRIDE='Fusion'))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn('SKIP', result.stdout)
+        self.assertEqual(len(self.connections) - start, 2)
+        self.assertFalse(any(t.is_active() for t in self.connections[start:]))
+
     def test_destination_gui_autorefresh_over_ssh(self):
         binary = BUILD / 'test_profiles'
         if not binary.exists():
